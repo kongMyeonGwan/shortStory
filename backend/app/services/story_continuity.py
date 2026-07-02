@@ -1502,11 +1502,11 @@ def _happy_prince_continuity_prompt(scene_number: int, state: dict[str, Any], ev
     ruby_memory = memory_state.get("ruby_removed", {})
     if isinstance(ruby_memory, dict) and int(ruby_memory.get("scenes_elapsed", 0) or 0) > 0:
         parts.append(f"Story memory: the ruby was removed {ruby_memory.get('scenes_elapsed')} scene(s) ago; this absence is established memory and must not visually reset.")
-    commitment_memory = memory_state.get("swallow_commitment", {})
-    if isinstance(commitment_memory, dict):
+    commitment_memory = memory_state.get("swallow_commitment")
+    if commitment_memory and isinstance(commitment_memory, dict):
         parts.append("Story memory: the swallow already committed to staying with the prince; preserve that remembered loyalty in the composition.")
-    death_memory = memory_state.get("swallow_death", {})
-    if isinstance(death_memory, dict) and not _is_spiritual_scene(" ".join(event.get("source_text", "") for event in (events or []))):
+    death_memory = memory_state.get("swallow_death")
+    if death_memory and isinstance(death_memory, dict) and not _is_spiritual_scene(" ".join(event.get("source_text", "") for event in (events or []))):
         parts.append("Story memory: the swallow has died in the earthly story; do not show it alive unless this scene is explicitly spiritual or heavenly.")
     consequence_state = state.get("consequence_state", {}) if isinstance(state.get("consequence_state"), dict) else {}
     unresolved = [key for key, value in consequence_state.items() if isinstance(value, dict) and value.get("resolved") is not True]
