@@ -1389,10 +1389,10 @@ def build_director_composition_timeline_artifact(trace: dict[str, Any], script: 
             required_action = "asset_transfer"
         if "remove_gold_leaf" in event_types:
             required_objects.append("gold_leaf")
-            required_action = "asset_transfer"
+            # No required_action since the vision QA schema does not define a gold_leaf transfer field
         if "deliver_gold_leaf" in event_types:
             required_objects.append("gold_leaf")
-            required_action = "asset_transfer"
+            # No required_action since the vision QA schema does not define a gold_leaf transfer field
         for event in events:
             delta = event.get("state_delta") if isinstance(event, dict) else {}
             if isinstance(delta, dict) and delta.get("object_id"):
