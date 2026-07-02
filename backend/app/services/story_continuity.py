@@ -349,6 +349,13 @@ def extract_story_events(scene: Any, ruleset: str, state_before: dict[str, Any] 
     state_before = state_before or deepcopy(HAPPY_PRINCE_INITIAL_STATE)
     events: list[dict[str, Any]] = []
 
+    allow_gold_leaf_removal = True
+    if isinstance(scene_context, dict):
+        bp_event = scene_context.get("event")
+        bp_beat_type = scene_context.get("beat_type")
+        if bp_event not in ("remove_gold_leaf", "deliver_gold_leaf") and bp_beat_type != "asset_transfer":
+            allow_gold_leaf_removal = False
+
     removal_in_narration = _has_removal_context(narration)
     removal_in_visual_state = _has_removal_context(visual_state)
     absent_in_visual_state = _has_any(visual_state, ABSENCE_MARKERS)
@@ -443,11 +450,11 @@ def extract_story_events(scene: Any, ruleset: str, state_before: dict[str, Any] 
     gold_leaf_result_context = _has_any(source_text, ("lead heart", "납 심장", "심장", "evidence", "증거")) and not _has_any(event_source_text, ("내어주", "주었", "줬", "나누", "떼", "removed", "remove", "give", "gave", "given"))
     gold_leaf_zero_in_visual_state = _has_any(visual_state, gold_leaf_zero_markers)
     gold_leaf_zero_in_narration = _has_any(narration, gold_leaf_zero_markers)
-    if not swallow_death_or_farewell and current_gold_leaf > 0 and (gold_leaf_zero_in_visual_state or (not suppress_narration_asset_events and gold_leaf_zero_in_narration)):
+    if allow_gold_leaf_removal and not swallow_death_or_farewell and current_gold_leaf > 0 and (gold_leaf_zero_in_visual_state or (not suppress_narration_asset_events and gold_leaf_zero_in_narration)):
         events.append(_event("remove_gold_leaf", scene_number, visual_state if gold_leaf_zero_in_visual_state else source_text, {"gold_leaf_delta": -current_gold_leaf, "prince_beauty_level_delta": -40}))
-    elif not suppress_narration_asset_events and not swallow_death_or_farewell and current_gold_leaf > 0 and not gold_leaf_result_context and event_source_text and _has_removal_context(event_source_text) and _has_any(event_source_text, ("gold leaf", "gold leaves", "gold plating", "gold piece", "gold pieces", "황금잎", "금박", "황금 조각", "황금조각", "금 조각", "금조각", "겉의 금", "황금", "금이", "gold", "장식")):
+    elif allow_gold_leaf_removal and not suppress_narration_asset_events and not swallow_death_or_farewell and current_gold_leaf > 0 and not gold_leaf_result_context and event_source_text and _has_removal_context(event_source_text) and _has_any(event_source_text, ("gold leaf", "gold leaves", "gold plating", "gold piece", "gold pieces", "황금잎", "금박", "황금 조각", "황금조각", "금 조각", "금조각", "겉의 금", "황금", "금이", "gold", "장식")):
         events.append(_event("remove_gold_leaf", scene_number, event_source_text, {"gold_leaf_delta": -30, "prince_beauty_level_delta": -20}))
-    elif not swallow_death_or_farewell and current_gold_leaf > 0 and _has_any(visual_state, ("almost no gold", "no gold", "barely any gold", "거의 금", "금도 모두 사라", "금박 없음")):
+    elif allow_gold_leaf_removal and not swallow_death_or_farewell and current_gold_leaf > 0 and _has_any(visual_state, ("almost no gold", "no gold", "barely any gold", "거의 금", "금도 모두 사라", "금박 없음")):
         events.append(_event("remove_gold_leaf", scene_number, visual_state, {"gold_leaf_delta": -60, "prince_beauty_level_delta": -40}))
 
     ruby_delivery_negative = _has_any(source_text, ("ruby absent", "ruby not present", "no ruby", "no ruby remains", "ruby removed", "ruby detached", "empty ruby socket"))
