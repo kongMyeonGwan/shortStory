@@ -421,7 +421,7 @@ def extract_story_events(scene: Any, ruleset: str, state_before: dict[str, Any] 
 
     swallow_death_or_farewell = _has_any(source_text, (
         "제비는 죽", "제비가 죽", "swallow died", "dead swallow", "최후", "숨을 거두", "죽고",
-        "잠들었", "영원한 안식", "발치에 잠들", "안식을 찾",
+        "잠들었", "영원한 안식", "발치에 잠들", "안식을 찾", "생을 마쳤", "이별", "마감",
     )) and _has_any(source_text, ("제비", "swallow"))
 
     if swallow_death_or_farewell:
