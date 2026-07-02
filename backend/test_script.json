@@ -1,0 +1,20 @@
+{
+    "title": "조선시대 궁궐의 비밀 3가지",
+    "scenes": [
+        {
+            "scene_number": 1,
+            "narration": "조선시대 궁궐에 숨겨진 비밀, 알고 있어?",
+            "image_prompt": "3D animation style, a mysterious ancient Korean Joseon dynasty palace at night, glowing lanterns, misty atmosphere, moonlight casting shadows on traditional tiled roofs, 9:16 vertical composition, cinematic lighting, ultra detailed"
+        },
+        {
+            "scene_number": 2,
+            "narration": "경복궁 근정전 천장에는 용 두 마리가 있어.",
+            "image_prompt": "3D animation style, close-up of an ornate Korean palace ceiling with two golden dragons carved in detail, traditional Korean patterns, warm golden lighting, 9:16 vertical composition, cinematic depth of field"
+        },
+        {
+            "scene_number": 3,
+            "narration": "이 용들은 왕을 지키는 수호신이었대.",
+            "image_prompt": "3D animation style, two majestic golden dragons flying protectively around a Korean king in royal robes, mystical energy aura, dramatic stormy sky, 9:16 vertical composition, epic cinematic lighting"
+        }
+    ]
+}

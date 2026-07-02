@@ -1,0 +1,14 @@
+128: as well as cards that are just nouns or noun phrases (i.e. lacking a predicate/verb).
+179: # 3. Must end with a predicate character (verb/adjective ending or connective ending)
+183: allowed_predicate_chars = set("다요죠오고며서면니지해게네어아여라군나마까걸세대야래데자")
+186: if last_char not in allowed_predicate_chars or is_noun:
+187: return False, f"lacks a verb/predicate ending (it ends in '{last_word}' which is recognized as a noun/phrase)"
+289: - ⚠️ NATURAL WORD ORDER (표준 어순 유지 절대 규칙): 자막 분리 시 원래 문장의 어순(주어 + 목적어 + 서술어)을 절대 파괴하지 마십시오. 서술어를 앞 카드에 당겨쓰는 도치법을 엄격히 금지합니다.
+294: - 생성 완료 후 반드시 다음 자가 검사를 수행하십시오: "카드 순서를 이어서 읽었을 때 한국어 어순이 자연스럽고 도치법이 쓰이지 않았는가?" 아니라면 어순을 올바르게 고쳐 재작성하십시오.
+991: This prevents inverted word order (도치법) where the predicate is placed before the object/adverb.
+1024: f"Scene {scene.get('scene_number')} narration has inverted word order (도치법). "
+1025: f"Intermediate card '{card}' ends with a terminal predicate ('{clean_card[-1]}'), "
+1321: Automatically repair incomplete concluding predicates for the final Korean subtitle card of a scene.
+2085: f"• ⚠️ CRITICAL KOREAN GRAMMAR RULE: You must strictly follow Subject-Object-Verb (SOV) order. Never place a terminal predicate before the object/adverb. Every scene's final card/sentence MUST end with a complete concluding predicate (e.g., ending in '다', '요', '죠', '오', '라', '군', '구나', '지', '마', '까', '해', '게', '네'). NEVER end a scene with a connective verb (e.g., '고', '며', '서', '면') to prevent unnatural inversion. NEVER end a scene's narration with a noun phrase or a dangling noun (e.g., '순간', '의미', '마음', '선물', '시간', '길', '사람', '때'). If you want to say '왕자의 눈물을 알게 된 순간', you must write '왕자의 눈물을 **알게 된 순간이었습니다**' or '왕자의 눈물을 **알게 된 순간이었죠**' so that it ends with a proper verb/predicate. Conjunctions (그리고, 그런데, 하지만, 그러나, 그래서, 따라서 등) must NEVER appear at the end of any subtitle card. In addition, do NOT split sentences on particles (은/는/이/가/을/를 등) in a way that separates them from their nouns, and ensure subtitle cards split at natural semantic sentence units first.\n"
+2302: # Enforce concluding predicate check for the last card of the entire script
+2330: f"The final subtitle card of the script ('{card}') must end with a complete concluding predicate or connective verb (e.g. ending in '다', '요', '죠', '고', '며', '서' etc.). "

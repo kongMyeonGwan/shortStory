@@ -1,0 +1,36 @@
+# Dependencies
+node_modules/
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Environment
+.env
+secrets/
+
+# Generated outputs
+backend/outputs/
+outputs/
+
+# Build
+frontend/dist/
+
+# IDE
+.vscode/
+.idea/
+
+# Google OAuth
+client_secret.json
+token.json
+**/client_secret.json
+**/token.json
+
+# Local data & Databases
+postgres-data/
+n8n-data/
+logs/
+scratch/
+.pytest_cache/
+.claude/
+.claude_backup/

@@ -1,0 +1,16 @@
+Starting FastAPI server...
+Checking server health...
+Health response: 200 -> {'status': 'healthy'}
+Sending POST request to /api/generate/images...
+Response code: 200
+Duration: 53.20 seconds
+Response JSON:
+{'status': 'success', 'job_id': 'img_1fdd5e63', 'output_dir': 'outputs\\img_1fdd5e63', 'images': [{'scene_number': 1, 'file_path': 'outputs\\img_1fdd5e63\\images\\scene_01.png', 'url': '/outputs/img_1fdd5e63/images/scene_01.png'}, {'scene_number': 2, 'file_path': 'outputs\\img_1fdd5e63\\images\\scene_02.png', 'url': '/outputs/img_1fdd5e63/images/scene_02.png'}]}
+
+Verifying downloaded files on disk...
+Scene 1: Path: outputs\img_1fdd5e63\images\scene_01.png | Exists: True | Size: 2295946 bytes
+SUCCESS: Scene 1 verified.
+Scene 2: Path: outputs\img_1fdd5e63\images\scene_02.png | Exists: True | Size: 2381616 bytes
+SUCCESS: Scene 2 verified.
+Stopping FastAPI server...
+FastAPI server stopped.

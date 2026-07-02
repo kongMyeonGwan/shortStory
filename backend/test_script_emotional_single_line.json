@@ -1,0 +1,23 @@
+{
+  "title": "어린왕자의 하루",
+  "scenes": [
+    {
+      "scene_number": 1,
+      "narration": "어린왕자는 **별**에서\n\n조용히 **일어났죠**",
+      "image_prompt": "3D Pixar style high-quality animation, the Little Prince waking up on a tiny asteroid, soft morning sunlight, deep warm colors, 9:16 vertical composition",
+      "visual_tone": "neutral"
+    },
+    {
+      "scene_number": 2,
+      "narration": "하루에 세 번\n\n**장미**에게 물을 줘요",
+      "image_prompt": "3D Pixar style high-quality animation, the Little Prince watering a beautiful single red rose, glowing glass dome, starlight twinkling, 9:16 vertical composition",
+      "visual_tone": "emotional"
+    },
+    {
+      "scene_number": 3,
+      "narration": "멀리서 불어오는\n\n**바람**을 느끼며\n\n행복을 **꿈꾸네요**",
+      "image_prompt": "3D Pixar style high-quality animation, the Little Prince sitting on the edge of his asteroid, staring at the starry nebula, peaceful wind blowing, 9:16 vertical composition",
+      "visual_tone": "emotional"
+    }
+  ]
+}

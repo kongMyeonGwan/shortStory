@@ -1,0 +1,90 @@
+/* ═══════════════════════════════════════════════════════════════
+   Type definitions for the AI Short-form Video Pipeline UI
+   ═══════════════════════════════════════════════════════════════ */
+
+export interface GenerateRequest {
+  topic: string;
+  language: string;
+  duration_seconds: number;
+  voice_id?: string;
+  bgm_name?: string;
+  use_crossfade?: boolean;
+  crossfade_duration?: number;
+  visual_style?: string;
+  voice_speed_factor?: number;
+  bypass_validation?: boolean;
+  story?: string;
+}
+
+export type JobStep =
+  | 'queued'
+  | 'script'
+  | 'images'
+  | 'tts'
+  | 'render'
+  | 'completed'
+  | 'failed';
+
+export interface SSEEvent {
+  step: JobStep;
+  progress: number;
+  message: string;
+  result_url?: string;
+  error?: string;
+  data?: any;
+}
+
+export interface ScriptScene {
+  scene_number: number;
+  narration: string;
+  image_prompt: string;
+  duration_hint?: number;
+  imageUrl?: string;
+}
+
+export interface ScriptData {
+  title: string;
+  character_sheet?: string;
+  scenes: ScriptScene[];
+}
+
+export interface PipelineState {
+  status: 'idle' | 'generating' | 'completed' | 'error';
+  events: SSEEvent[];
+  progress: number;
+  currentStep: JobStep | null;
+  currentMessage: string;
+  resultUrl: string | null;
+  error: string | null;
+  scriptData: ScriptData | null;
+  lastRequest: GenerateRequest | null;
+}
+
+/* Pipeline step metadata */
+export const PIPELINE_STEPS: JobStep[] = ['script', 'images', 'tts', 'render'];
+
+export const STEP_META: Record<JobStep, { label: string; icon: string; desc: string }> = {
+  queued:    { label: '대기 중',       icon: '⏳', desc: '파이프라인 준비 중' },
+  script:    { label: '대본 생성',     icon: '📝', desc: 'AI가 대본을 작성합니다' },
+  images:    { label: '이미지 생성',   icon: '🎨', desc: '장면 이미지를 그립니다' },
+  tts:       { label: '음성 합성',     icon: '🎙️', desc: '나레이션을 녹음합니다' },
+  render:    { label: '영상 렌더링',   icon: '🎬', desc: 'FFmpeg 영상 합성' },
+  completed: { label: '완료',          icon: '✅', desc: '영상이 완성되었습니다' },
+  failed:    { label: '실패',          icon: '❌', desc: '오류가 발생했습니다' },
+};
+
+export const LANGUAGE_OPTIONS = [
+  { value: 'ko', label: '🇰🇷 한국어', short: 'KO' },
+  { value: 'en', label: '🇺🇸 English', short: 'EN' },
+  { value: 'ja', label: '🇯🇵 日本語',  short: 'JA' },
+  { value: 'zh', label: '🇨🇳 中文',    short: 'ZH' },
+];
+
+export const DURATION_OPTIONS = [
+  { value: 30,  label: '30초 (Short)' },
+  { value: 60,  label: '60초 (1분)' },
+  { value: 70,  label: '70초' },
+  { value: 80,  label: '80초' },
+  { value: 90,  label: '90초 (1분 30초)' },
+  { value: 120, label: '2분' },
+];

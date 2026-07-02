@@ -1,0 +1,3 @@
+Generating image with gpt-image-1...
+Success for gpt-image-1!
+URL: None

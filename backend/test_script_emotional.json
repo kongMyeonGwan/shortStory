@@ -1,0 +1,23 @@
+{
+    "title": "어린왕자와 그의 장미",
+    "scenes": [
+        {
+            "scene_number": 1,
+            "narration": "어린왕자는\n**장미**를 떠났지만\n\n결국 다시\n**장미**를 생각했습니다",
+            "image_prompt": "3D animation style, the Little Prince standing on a small asteroid, looking at a single glowing red rose under a glass dome, starry cosmic background, emotional warm color palette, 9:16 vertical composition",
+            "visual_tone": "emotional"
+        },
+        {
+            "scene_number": 2,
+            "narration": "바람이 불고\n**별빛**이 흐르던 날\n\n소년은 소중한 비밀을\n**기억**했습니다",
+            "image_prompt": "3D animation style, the Little Prince talking to a golden fox in a meadow under a starry night sky, soft wind blowing through tall grass, cozy emotional atmosphere, 9:16 vertical composition",
+            "visual_tone": "neutral"
+        },
+        {
+            "scene_number": 3,
+            "narration": "가장 중요한 것은\n**마음**으로만 보여\n\n눈에는 보이지\n**않는단다**",
+            "image_prompt": "3D animation style, close-up of the Little Prince's face with a gentle smile, eyes reflecting the cosmos, starry background, extremely emotional and warm lighting, 9:16 vertical composition",
+            "visual_tone": "emotional"
+        }
+    ]
+}
