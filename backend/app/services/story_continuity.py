@@ -480,15 +480,20 @@ def extract_story_events(scene: Any, ruleset: str, state_before: dict[str, Any] 
     if _is_spiritual_scene(source_text):
         events.append(_event("heavenly_resolution", scene_number, source_text, {"heavenly_resolution": True}, confidence=0.9))
 
-    if _has_any(source_text, ("처음 만", "처음만", "만났", "first met", "met for the first time", "encountered", "came to the prince")):
-        events.append(_event("relationship_met", scene_number, source_text, {"relationship_stage": "met"}, confidence=0.85))
-    if _has_any(source_text, ("도와", "부탁", "전했", "전했습니다", "carried", "help", "helped", "request", "errand")):
-        events.append(_event("relationship_helping", scene_number, source_text, {"relationship_stage": "helper"}, confidence=0.8))
-    if _has_any(source_text, ("곁에 머물", "떠나지", "함께 있", "stay with", "stayed beside", "remain with", "would not leave")):
-        events.append(_event("relationship_committed", scene_number, source_text, {"relationship_stage": "committed"}, confidence=0.85))
-    existing_event_types = {event.get("type") for event in events if isinstance(event, dict)}
-    if not ({"swallow_dies", "heavenly_resolution"} & existing_event_types) and _has_any(source_text, ("사랑", "충성", "희생", "죽", "loved", "loyal", "devoted", "sacrifice", "died")) and _has_any(source_text, ("왕자", "prince")):
-        events.append(_event("relationship_sacrificial_love", scene_number, source_text, {"relationship_stage": "sacrificial_love"}, confidence=0.8))
+    swallow_alive = _get_path(state_before, "swallow.alive")
+    if swallow_alive is None:
+        swallow_alive = True
+
+    if swallow_alive:
+        if _has_any(source_text, ("처음 만", "처음만", "만났", "first met", "met for the first time", "encountered", "came to the prince")):
+            events.append(_event("relationship_met", scene_number, source_text, {"relationship_stage": "met"}, confidence=0.85))
+        if _has_any(source_text, ("도와", "부탁", "전했", "전했습니다", "carried", "help", "helped", "request", "errand")):
+            events.append(_event("relationship_helping", scene_number, source_text, {"relationship_stage": "helper"}, confidence=0.8))
+        if _has_any(source_text, ("곁에 머물", "떠나지", "함께 있", "stay with", "stayed beside", "remain with", "would not leave")):
+            events.append(_event("relationship_committed", scene_number, source_text, {"relationship_stage": "committed"}, confidence=0.85))
+        existing_event_types = {event.get("type") for event in events if isinstance(event, dict)}
+        if not ({"swallow_dies", "heavenly_resolution"} & existing_event_types) and _has_any(source_text, ("사랑", "충성", "희생", "죽", "loved", "loyal", "devoted", "sacrifice", "died")) and _has_any(source_text, ("왕자", "prince")):
+            events.append(_event("relationship_sacrificial_love", scene_number, source_text, {"relationship_stage": "sacrificial_love"}, confidence=0.8))
 
     return events
 
