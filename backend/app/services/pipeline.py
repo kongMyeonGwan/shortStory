@@ -828,6 +828,7 @@ async def run_pipeline(
             image_paths=image_paths,
             scene_state_ledger=scene_state_ledger,
             ruleset=story_state_trace.get("ruleset"),
+            visual_style=request.visual_style,
         )
         image_vision_qa_report_path = job_dir / "image_vision_qa_report.json"
         image_vision_qa_report.update({"image_vision_qa_report_path": str(image_vision_qa_report_path)})

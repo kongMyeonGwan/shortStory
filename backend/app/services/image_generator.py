@@ -211,6 +211,7 @@ async def qa_scene_image_with_vision(
     image_path: Path,
     scene_state: dict,
     final_prompt: str | None = None,
+    visual_style: str | None = None,
 ) -> dict:
     """Use a vision-capable model to verify a generated image against the scene state ledger."""
     if not scene_state or "ruby" not in scene_state:
@@ -222,6 +223,39 @@ async def qa_scene_image_with_vision(
             "skipped": True,
             "reason": "No scene state provided",
         }
+
+    example_render = "storybook painterly"
+    example_brush = "soft painterly"
+    example_texture = "painted canvas"
+
+    style_normalized = None
+    if visual_style:
+        style_lower = visual_style.lower()
+        if any(marker in style_lower for marker in ("3d", "pixar", "cgi", "render", "dreamworks", "disney", "arcane")):
+            style_normalized = "three_d"
+        elif any(marker in style_lower for marker in ("anime", "shinkai", "ghibli", "애니", "manga")):
+            style_normalized = "anime"
+        elif any(marker in style_lower for marker in ("photo", "photoreal", "realistic", "실사", "cinematic")):
+            style_normalized = "photoreal"
+        elif any(marker in style_lower for marker in ("watercolor", "수채화")):
+            style_normalized = "watercolor"
+
+    if style_normalized == "three_d":
+        example_render = "3D digital cartoon animation"
+        example_brush = "none"
+        example_texture = "smooth digital render"
+    elif style_normalized == "anime":
+        example_render = "cel-shaded anime"
+        example_brush = "clean linework"
+        example_texture = "digital art"
+    elif style_normalized == "photoreal":
+        example_render = "cinematic photograph"
+        example_brush = "none"
+        example_texture = "photorealistic"
+    elif style_normalized == "watercolor":
+        example_render = "watercolor illustration"
+        example_brush = "watercolor wash"
+        example_texture = "textured paper"
 
     image_b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
     qa_prompt = (
@@ -260,11 +294,11 @@ async def qa_scene_image_with_vision(
         "  \"important_object_visibility\": {\"ruby\": true},\n"
         "  \"composition_quality_score\": 82,\n"
         "  \"focus_confusion\": false,\n"
-        "  \"render_style_observed\": \"storybook painterly\",\n"
+        f"  \"render_style_observed\": \"{example_render}\",\n"
         "  \"color_grading_observed\": \"cool blue gold\",\n"
-        "  \"brush_style_observed\": \"soft painterly\",\n"
+        f"  \"brush_style_observed\": \"{example_brush}\",\n"
         "  \"lighting_style_observed\": \"moonlit\",\n"
-        "  \"texture_style_observed\": \"painted canvas\",\n"
+        f"  \"texture_style_observed\": \"{example_texture}\",\n"
         "  \"confidence\": 0.92,\n"
         "  \"reason\": \"brief visual evidence\"\n"
         "}\n"
@@ -396,6 +430,7 @@ async def build_image_vision_qa_report(
     image_paths: list[Path],
     scene_state_ledger: list[dict],
     ruleset: str | None = None,
+    visual_style: str | None = None,
 ) -> dict:
     """Run vision QA for generated scene images using ledger rows."""
     state_by_scene = {
@@ -416,7 +451,7 @@ async def build_image_vision_qa_report(
             continue
         final_prompt_path = image_path.with_name(f"{image_path.stem}_final_prompt.txt")
         final_prompt = final_prompt_path.read_text(encoding="utf-8") if final_prompt_path.exists() else None
-        results.append(await qa_scene_image_with_vision(scene, image_path, state_by_scene.get(scene.scene_number, {}), final_prompt))
+        results.append(await qa_scene_image_with_vision(scene, image_path, state_by_scene.get(scene.scene_number, {}), final_prompt, visual_style=visual_style))
     issues = [issue for result in results for issue in result.get("issues", [])]
     profile = get_profile(ruleset)
     return {
