@@ -182,8 +182,8 @@ def evaluate_happy_prince_vision_observation(scene_state: dict, observed_state: 
     positions = positions if isinstance(positions, dict) else {}
     prince_pos = str(positions.get("prince", "") or "").lower()
     swallow_pos = str(positions.get("swallow", "") or "").lower()
-    prince_visible = not has_positions or prince_pos not in {"", "none", "null", "not_visible", "absent"}
-    swallow_visible = not has_positions or swallow_pos not in {"", "none", "null", "not_visible", "absent"}
+    prince_visible = not has_positions or prince_pos not in {"", "none", "null", "not_visible", "not visible", "absent", "offscreen", "off-screen", "off_screen"}
+    swallow_visible = not has_positions or swallow_pos not in {"", "none", "null", "not_visible", "not visible", "absent", "offscreen", "off-screen", "off_screen"}
     both_visible = prince_visible and swallow_visible
     if both_visible and (committed or loyalty_level >= 90) and observed_state.get("prince_swallow_close_together") is False:
         issues.append(_vision_issue("relationship_committed_not_close", "swallow_committed_to_prince/high loyalty requires the swallow to appear close or attentive to the prince"))
@@ -284,23 +284,23 @@ async def qa_scene_image_with_vision(
         "  \"emotional_bond_visible\": true,\n"
         "  \"characters_appear_unrelated\": false,\n"
         "  \"important_objects\": {\"ruby\": {\"visible\": true, \"count\": 1, \"holder\": \"swallow\", \"location\": \"beak\", \"attached_to\": null}},\n"
-        "  \"time_of_day_observed\": \"night\",\n"
-        "  \"weather_observed\": \"snow\",\n"
-        "  \"location_observed\": \"city_square\",\n"
-        "  \"camera_direction_observed\": \"close_up\",\n"
-        "  \"character_positions_observed\": {\"prince\": \"center\", \"swallow\": \"near_prince\"},\n"
+        "  \"time_of_day_observed\": \"<observed_time_of_day_or_none>\",\n"
+        "  \"weather_observed\": \"<observed_weather_or_none>\",\n"
+        "  \"location_observed\": \"<observed_location_or_background_setting>\",\n"
+        "  \"camera_direction_observed\": \"<observed_camera_direction_or_shot_scale_e.g._close_up_medium_wide>\",\n"
+        "  \"character_positions_observed\": {\"prince\": \"<observed_position_or_not_visible>\", \"swallow\": \"<observed_position_or_not_visible>\"},\n"
         "  \"transfer_action_clear\": true,\n"
         "  \"primary_subject_clear\": true,\n"
         "  \"important_object_visibility\": {\"ruby\": true},\n"
         "  \"composition_quality_score\": 82,\n"
         "  \"focus_confusion\": false,\n"
         f"  \"render_style_observed\": \"{example_render}\",\n"
-        "  \"color_grading_observed\": \"cool blue gold\",\n"
+        "  \"color_grading_observed\": \"<observed_color_grading_or_dominant_colors>\",\n"
         f"  \"brush_style_observed\": \"{example_brush}\",\n"
-        "  \"lighting_style_observed\": \"moonlit\",\n"
+        "  \"lighting_style_observed\": \"<observed_lighting_style_e.g._sunset_daylight_moonlit>\",\n"
         f"  \"texture_style_observed\": \"{example_texture}\",\n"
         "  \"confidence\": 0.92,\n"
-        "  \"reason\": \"brief visual evidence\"\n"
+        "  \"reason\": \"<brief_visual_evidence_and_reasoning_for_the_above_fields>\"\n"
         "}\n"
         "Definitions: ruby_visible means a red ruby jewel is visible anywhere in the image; ruby_attached_to_prince means the red ruby is physically attached/restored to the prince statue. "
         "left_sapphire_visible/right_sapphire_visible mean blue sapphire jewels are visible anywhere; left_sapphire_attached_to_prince/right_sapphire_attached_to_prince mean the blue jewels are attached/restored to the statue's left/right eye from the statue's own perspective. If the side is ambiguous, use your best visual judgment and explain in reason. "
