@@ -206,22 +206,193 @@ def _json_from_vision_text(text: str) -> dict:
         raise
 
 
+def _structure_assets_from_scene_state(scene_state: dict) -> dict[str, dict]:
+    """Return the story's tracked assets for this scene from the ledger row."""
+    asset_state = scene_state.get("asset_state")
+    return asset_state if isinstance(asset_state, dict) else {}
+
+
+def build_generic_vision_qa_prompt(scene_state: dict, final_prompt: str | None, example_render: str) -> str:
+    """Build a story-agnostic vision QA prompt driven by the scene's tracked assets.
+
+    Unlike the Happy Prince prompt, this asks the model only to observe each tracked
+    object generically (visible / holder / present), so continuity can be checked for
+    any story without per-story fields.
+    """
+    assets = _structure_assets_from_scene_state(scene_state)
+    asset_lines = []
+    for asset_id, values in assets.items():
+        label = values.get("display_name") or asset_id.replace("_", " ")
+        holder = values.get("current_holder")
+        present = values.get("present", True)
+        expectation = (
+            f"expected GONE/destroyed (not on screen)" if present is False
+            else f"expected present, held by '{holder}'" if holder and holder not in ("scene", None)
+            else "expected present in the scene"
+        )
+        asset_lines.append(f"    - {asset_id} (\"{label}\"): {expectation}")
+    asset_block = "\n".join(asset_lines) if asset_lines else "    (no tracked objects this scene)"
+
+    return (
+        "You are a strict visual QA inspector for a generated short-form story image. "
+        "You MUST inspect the actual image pixels, not the prompt. "
+        "Do not invent or infer objects that are not visible; use the prompt only as comparison context. "
+        "Report what you actually see for each tracked object below.\n"
+        "Tracked objects and their expected continuity state this scene:\n"
+        f"{asset_block}\n\n"
+        "Return ONLY this JSON object shape, no markdown, no extra keys:\n"
+        "{\n"
+        '  "important_objects": {"<object_id>": {"visible": true, "count": 1, "holder": "<who holds/wears it or none>", "location": "<where in frame>"}},\n'
+        '  "primary_subject_clear": true,\n'
+        '  "composition_quality_score": 80,\n'
+        '  "focus_confusion": false,\n'
+        '  "time_of_day_observed": "<time_or_none>",\n'
+        '  "weather_observed": "<weather_or_none>",\n'
+        '  "location_observed": "<location_or_background>",\n'
+        '  "camera_direction_observed": "<shot_scale_e.g._close_up_medium_wide>",\n'
+        f'  "render_style_observed": "{example_render}",\n'
+        '  "color_grading_observed": "<dominant_colors_or_grading>",\n'
+        '  "lighting_style_observed": "<lighting_e.g._sunset_daylight_moonlit>",\n'
+        '  "confidence": 0.9,\n'
+        '  "reason": "<brief_visual_evidence>"\n'
+        "}\n"
+        "important_objects MUST include one entry for every tracked object id listed above, "
+        "with visible/count/holder/location based only on the pixels you see. "
+        "If an object is not visible, set visible=false. "
+        f"CURRENT SCENE STATE: {json.dumps(scene_state, ensure_ascii=False)}\n"
+        f"Final prompt excerpt: {(final_prompt or '')[:1500]}"
+    )
+
+
+def evaluate_generic_vision_observation(scene_state: dict, observed_state: dict) -> list[dict]:
+    """Deterministic, story-agnostic vision QA: verify tracked object continuity.
+
+    Flags the two continuity failures that matter for any story:
+      1. an object the ledger says is GONE/destroyed still visibly present, and
+      2. an object the ledger says was transferred away from its origin still shown
+         with its original holder.
+    """
+    issues: list[dict] = []
+    assets = _structure_assets_from_scene_state(scene_state)
+    observed_objects = observed_state.get("important_objects")
+    observed_objects = observed_objects if isinstance(observed_objects, dict) else {}
+
+    for asset_id, values in assets.items():
+        label = values.get("display_name") or asset_id.replace("_", " ")
+        obs = observed_objects.get(asset_id)
+        obs = obs if isinstance(obs, dict) else {}
+        obs_visible = obs.get("visible")
+        obs_holder = str(obs.get("holder") or "").strip().lower()
+
+        # Rule 1: destroyed/gone asset must not be visibly present.
+        if values.get("present") is False and obs_visible is True:
+            issues.append(_vision_issue(
+                "asset_gone_but_visible",
+                f"{label} is gone/destroyed in the story state but is visibly present in the image",
+            ))
+            continue
+
+        # Rule 2: an asset transferred away from its origin should not still read as
+        # held by its original owner. Only check when the ledger recorded a move.
+        origin = str(values.get("origin_holder") or "").strip().lower()
+        holder = str(values.get("current_holder") or "").strip().lower()
+        moved_from_origin = bool(origin) and bool(holder) and holder != origin and holder not in ("scene",)
+        if moved_from_origin and obs_holder and obs_holder == origin:
+            issues.append(_vision_issue(
+                "asset_still_with_original_holder",
+                f"{label} was transferred to '{holder}' but the image still shows it held by '{origin}'",
+            ))
+    return issues
+
+
+async def _run_generic_vision_qa(
+    scene: ScriptScene,
+    image_path: Path,
+    image_b64: str,
+    scene_state: dict,
+    qa_prompt: str,
+) -> dict:
+    """Run vision QA for a structure-driven (generic) story image."""
+    last_error: Exception | None = None
+    data: dict | None = None
+    for attempt in range(1, 4):
+        try:
+            model = settings.thinking_model
+            logger.info("LLM route=thinking model=%s function=generic_vision_qa scene=%s attempt=%s", model, scene.scene_number, attempt)
+            response = await client.chat.completions.create(
+                model=model,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": qa_prompt},
+                            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_b64}"}},
+                        ],
+                    }
+                ],
+                temperature=0.0,
+                response_format={"type": "json_object"},
+            )
+            content = response.choices[0].message.content or "{}"
+            candidate = _json_from_vision_text(content)
+            observed = candidate.get("observed_state") if isinstance(candidate.get("observed_state"), dict) else candidate
+            if not isinstance(observed.get("important_objects"), dict):
+                last_error = ValueError("Vision QA response missing important_objects")
+                continue
+            data = candidate
+            break
+        except Exception as exc:
+            last_error = exc
+            continue
+    if data is None:
+        return {
+            "status": "FAIL",
+            "scene_number": scene.scene_number,
+            "observed_state": {},
+            "issues": [_vision_issue("vision_qa_error", f"Generic vision QA failed closed after retries: {last_error}")],
+            "input_type": "actual_png_image",
+            "image_path": str(image_path),
+            "vision_input_mode": "data_image_url_base64",
+        }
+    observed = data.get("observed_state") if isinstance(data.get("observed_state"), dict) else data
+    observed.setdefault("important_objects", {})
+    issues = evaluate_generic_vision_observation(scene_state, observed)
+    return {
+        "status": "FAIL" if issues else "PASS",
+        "scene_number": scene.scene_number,
+        "observed_state": observed,
+        "issues": issues,
+        "llm_route": "thinking",
+        "model_used": settings.thinking_model,
+        "input_type": "actual_png_image",
+        "image_path": str(image_path),
+        "image_bytes": image_path.stat().st_size,
+        "vision_input_mode": "data_image_url_base64",
+        "prompt_used_only_as_context": True,
+    }
+
+
 async def qa_scene_image_with_vision(
     scene: ScriptScene,
     image_path: Path,
     scene_state: dict,
     final_prompt: str | None = None,
     visual_style: str | None = None,
+    ruleset: str | None = None,
 ) -> dict:
     """Use a vision-capable model to verify a generated image against the scene state ledger."""
-    if not scene_state or "ruby" not in scene_state:
+    is_happy_prince = ruleset == "happy_prince" or (scene_state and "ruby" in scene_state)
+    generic_assets = _structure_assets_from_scene_state(scene_state) if scene_state else {}
+    # Happy Prince needs its ruby/sapphire fields; generic stories need tracked assets.
+    # Skip only when neither observation target exists.
+    if not scene_state or (not is_happy_prince and not generic_assets):
         return {
             "status": "PASS",
             "scene_number": scene.scene_number,
             "observed_state": {},
             "issues": [],
             "skipped": True,
-            "reason": "No scene state provided",
+            "reason": "No trackable scene state provided",
         }
 
     example_render = "storybook painterly"
@@ -258,6 +429,12 @@ async def qa_scene_image_with_vision(
         example_texture = "textured paper"
 
     image_b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
+
+    if not is_happy_prince:
+        # Story-agnostic vision QA driven by the structure's tracked assets.
+        generic_prompt = build_generic_vision_qa_prompt(scene_state, final_prompt, example_render)
+        return await _run_generic_vision_qa(scene, image_path, image_b64, scene_state, generic_prompt)
+
     qa_prompt = (
         "You are a strict visual QA inspector for a generated image from The Happy Prince. "
         "You MUST inspect the actual image pixels, not the prompt. "
@@ -451,7 +628,7 @@ async def build_image_vision_qa_report(
             continue
         final_prompt_path = image_path.with_name(f"{image_path.stem}_final_prompt.txt")
         final_prompt = final_prompt_path.read_text(encoding="utf-8") if final_prompt_path.exists() else None
-        results.append(await qa_scene_image_with_vision(scene, image_path, state_by_scene.get(scene.scene_number, {}), final_prompt, visual_style=visual_style))
+        results.append(await qa_scene_image_with_vision(scene, image_path, state_by_scene.get(scene.scene_number, {}), final_prompt, visual_style=visual_style, ruleset=ruleset))
     issues = [issue for result in results for issue in result.get("issues", [])]
     profile = get_profile(ruleset)
     return {

@@ -1724,6 +1724,129 @@ def _story_structure_user_prompt(topic: str, essence: str) -> str:
     )
 
 
+_VALID_ACTS = ("beginning", "middle", "ending")
+_VALID_CATEGORIES = ("required", "consequence", "optional")
+
+# LLM often emits dramaturgical stage names in `act`; map them onto the 3-act schema.
+_ACT_ALIASES = {
+    "beginning": "beginning", "setup": "beginning", "intro": "beginning", "introduction": "beginning",
+    "exposition": "beginning", "opening": "beginning", "hook": "beginning",
+    "middle": "middle", "rising": "middle", "rising_action": "middle", "development": "middle",
+    "confrontation": "middle", "turn": "middle", "crisis": "middle", "climax": "middle",
+    "ending": "ending", "resolution": "ending", "denouement": "ending", "falling_action": "ending",
+    "conclusion": "ending", "epilogue": "ending", "aftermath": "ending",
+}
+_CATEGORY_ALIASES = {
+    "required": "required", "core": "required", "main": "required", "plot": "required",
+    "consequence": "consequence", "result": "consequence", "effect": "consequence", "aftermath": "consequence",
+    "optional": "optional", "extra": "optional", "filler": "optional", "bonus": "optional",
+}
+
+
+def _slugify_id(value: str, fallback: str) -> str:
+    """Force an id into safe snake_case ascii (used for file names, keys, graph nodes)."""
+    text = str(value or "").strip().lower()
+    # keep ascii letters/digits/underscore; turn spaces/hyphens/other into underscore
+    text = re.sub(r"[^a-z0-9]+", "_", text)
+    text = re.sub(r"_+", "_", text).strip("_")
+    return text or fallback
+
+
+def _normalize_structure_data(data: dict, topic: str) -> dict:
+    """Normalize raw LLM structure output to the schema before validation.
+
+    Unattended runs must survive any single topic, so we coerce the fields the model
+    most often gets wrong: act/category vocab, non-snake_case ids, and links that point
+    at asset ids or unknown names instead of real events.
+    """
+    if not isinstance(data, dict):
+        return data
+
+    # --- assets: normalize ids, keep a valid-id set ---
+    valid_asset_ids: set[str] = set()
+    normalized_assets = []
+    for idx, asset in enumerate(data.get("assets") or []):
+        if not isinstance(asset, dict):
+            continue
+        asset_id = _slugify_id(asset.get("id"), f"asset_{idx+1}")
+        asset["id"] = asset_id
+        if not str(asset.get("display_name") or "").strip():
+            asset["display_name"] = asset_id.replace("_", " ")
+        valid_asset_ids.add(asset_id)
+        normalized_assets.append(asset)
+    data["assets"] = normalized_assets
+
+    # --- characters: normalize ids ---
+    valid_char_ids: set[str] = set()
+    normalized_chars = []
+    for idx, char in enumerate(data.get("characters") or []):
+        if not isinstance(char, dict):
+            continue
+        char_id = _slugify_id(char.get("id"), f"character_{idx+1}")
+        char["id"] = char_id
+        if not str(char.get("display_name") or "").strip():
+            char["display_name"] = char_id.replace("_", " ")
+        valid_char_ids.add(char_id)
+        normalized_chars.append(char)
+    data["characters"] = normalized_chars
+
+    # --- events: first pass normalizes ids so links can be validated in a second pass ---
+    raw_events = [e for e in (data.get("events") or []) if isinstance(e, dict)]
+    for idx, event in enumerate(raw_events):
+        event["id"] = _slugify_id(event.get("id"), f"event_{idx+1}")
+    valid_event_ids = {e["id"] for e in raw_events}
+    valid_holders = valid_char_ids | {"scene", "gone"}
+
+    normalized_events = []
+    for idx, event in enumerate(raw_events):
+        self_id = event["id"]
+        event["act"] = _ACT_ALIASES.get(str(event.get("act", "")).strip().lower(), "middle")
+        event["category"] = _CATEGORY_ALIASES.get(str(event.get("category", "")).strip().lower(),
+                                                  "optional" if event.get("optional") else "required")
+        # Fill schema-required fields so one sparse event can't discard the whole
+        # structure at validation time (would silently fall back to an empty skeleton).
+        if not str(event.get("purpose") or "").strip():
+            event["purpose"] = self_id.replace("_", " ")
+        if not str(event.get("emotion") or "").strip():
+            event["emotion"] = "neutral"
+
+        def _keep_events(links):
+            out = []
+            for link in links or []:
+                slug = _slugify_id(link, "")
+                if slug and slug != self_id and slug in valid_event_ids and slug not in out:
+                    out.append(slug)
+            return out
+
+        event["dependencies"] = _keep_events(event.get("dependencies"))
+        event["consequences"] = _keep_events(event.get("consequences"))
+
+        # asset_transfers: keep only real assets and valid holders
+        clean_transfers = []
+        for transfer in event.get("asset_transfers") or []:
+            if not isinstance(transfer, dict):
+                continue
+            asset_id = _slugify_id(transfer.get("asset_id"), "")
+            to = _slugify_id(transfer.get("to"), "") or "scene"
+            if asset_id and (not valid_asset_ids or asset_id in valid_asset_ids):
+                if to not in valid_holders:
+                    to = "scene"
+                clean_transfers.append({"asset_id": asset_id, "to": to})
+        event["asset_transfers"] = clean_transfers
+
+        # required_objects: keep only declared assets
+        req_objs = [_slugify_id(o, "") for o in (event.get("required_objects") or [])]
+        event["required_objects"] = [o for o in req_objs if o and (not valid_asset_ids or o in valid_asset_ids)]
+
+        # required_characters: keep only declared characters
+        req_chars = [_slugify_id(c, "") for c in (event.get("required_characters") or [])]
+        event["required_characters"] = [c for c in req_chars if c and (not valid_char_ids or c in valid_char_ids)]
+
+        normalized_events.append(event)
+    data["events"] = normalized_events
+    return data
+
+
 def _fallback_story_structure(topic: str, ruleset: str = "generic") -> StoryStructure:
     """Minimal, never-empty structure so the pipeline survives an extraction failure."""
     return StoryStructure(
@@ -1786,6 +1909,7 @@ async def extract_story_structure(
         data = json.loads(raw)
         data["ruleset"] = "generic"
         data.setdefault("topic", topic)
+        data = _normalize_structure_data(data, topic)
         structure = StoryStructure.model_validate(data)
         if not structure.events:
             logger.warning("extract_story_structure returned no events; using fallback for topic=%s", topic)
