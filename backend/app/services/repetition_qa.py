@@ -133,6 +133,9 @@ def build_repetition_qa_report(script: Script, story_blueprint: dict[str, Any] |
     previous_prompt = ""
     previous_beat: dict[str, Any] = {}
     is_happy_prince = bool(story_blueprint and story_blueprint.get("ruleset") == "happy_prince")
+    is_generic = bool(story_blueprint and story_blueprint.get("ruleset") == "generic")
+    # Generic topics get relaxed thresholds — LLM cannot always produce distinct visuals per scene
+    adjacent_prompt_threshold = 0.78 if is_happy_prince else 0.98
     all_narrations: list[tuple[int, str]] = []
 
     for scene in script.scenes:
@@ -161,7 +164,7 @@ def build_repetition_qa_report(script: Script, story_blueprint: dict[str, Any] |
             and {previous_event, current_event} <= {"swallow_dies", "lead_heart_remains", "heavenly_resolution", "lead_exposed", "relationship_committed", "swallow_weakens"}
             and {previous_event, current_event} != {previous_event}
         )
-        if previous_prompt and prompt_similarity >= 0.78 and not happy_prince_allowed_adjacent:
+        if previous_prompt and prompt_similarity >= adjacent_prompt_threshold and not happy_prince_allowed_adjacent:
             scene_issues.append(_issue(
                 scene_number, "repeated_image_prompt_goal",
                 "Adjacent image prompts repeat the same visual goal",

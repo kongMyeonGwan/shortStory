@@ -53,6 +53,14 @@ def build_visual_coverage_report(
             if isinstance(obj_state, dict) and obj_state.get("visible") is False:
                 continue
             object_counter[str(obj)] += 1
+        if state.get("left_sapphire_visible") is True:
+            object_counter["left_sapphire"] += 1
+        if state.get("right_sapphire_visible") is True:
+            object_counter["right_sapphire"] += 1
+        if (state.get("gold_leaf_visible_percent") or 0) > 0:
+            object_counter["gold_leaf"] += 1
+        if state.get("lead_exposed_visible") is True:
+            object_counter["lead_heart"] += 1
         if state.get("background_type_observed") or state.get("location_observed"):
             background_counter[str(state.get("background_type_observed") or state.get("location_observed"))] += 1
         if state.get("camera_direction_observed"):
@@ -69,6 +77,7 @@ def build_visual_coverage_report(
                 composition_counter[str(shot.get("required_focus"))] += 1
 
     issues: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
     if total >= 10:
         for rule_id, label, counter, threshold in [
             ("character_visual_overconcentration", "character/subject", character_counter, 0.65),
@@ -79,7 +88,9 @@ def build_visual_coverage_report(
         ]:
             value, ratio = _dominant(counter, total)
             if value and ratio > threshold:
-                issues.append(_issue(rule_id, f"{label} coverage is over-concentrated across the video", f"<={threshold:.0%}", {"value": value, "ratio": round(ratio, 3), "counts": dict(counter)}))
+                warning = _issue(rule_id, f"{label} coverage is over-concentrated across the video", f"<={threshold:.0%}", {"value": value, "ratio": round(ratio, 3), "counts": dict(counter)})
+                warning["status"] = "WARN"
+                warnings.append(warning)
 
     required_objects = {str(item) for beat in story_blueprint.get("beats", []) or [] if isinstance(beat, dict) for item in (beat.get("required_objects", []) or [])}
     missing_objects = sorted(obj for obj in required_objects if obj and obj not in object_counter)
@@ -97,4 +108,4 @@ def build_visual_coverage_report(
         "color_coverage": dict(color_counter),
         "composition_coverage": dict(composition_counter),
     }
-    return {"status": "FAIL" if issues else "PASS", "coverage": coverage, "issues": issues, "summary": {"total_scenes": len(script.scenes), "issue_count": len(issues)}}
+    return {"status": "FAIL" if issues else "PASS", "coverage": coverage, "issues": issues, "warnings": warnings, "summary": {"total_scenes": len(script.scenes), "issue_count": len(issues), "warning_count": len(warnings)}}

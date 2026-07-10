@@ -14,6 +14,7 @@ export interface GenerateRequest {
   voice_speed_factor?: number;
   bypass_validation?: boolean;
   story?: string;
+  story_profile?: string;
 }
 
 export type JobStep =
@@ -81,7 +82,8 @@ export const LANGUAGE_OPTIONS = [
 ];
 
 export const DURATION_OPTIONS = [
-  { value: 30,  label: '30초 (Short)' },
+  { value: 20,  label: '20초 (테스트)' },
+  { value: 30,  label: '30초 (테스트)' },
   { value: 60,  label: '60초 (1분)' },
   { value: 70,  label: '70초' },
   { value: 80,  label: '80초' },

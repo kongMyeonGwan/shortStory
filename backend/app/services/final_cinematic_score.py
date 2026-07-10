@@ -30,10 +30,12 @@ def build_final_cinematic_score_report(
     audio_results: list[dict[str, Any]] | None = None,
     subtitles: list[Any] | None = None,
     threshold: int = 90,
+    capabilities: dict[str, bool] | None = None,
 ) -> dict[str, Any]:
     """Fuse all major Story/Director/Render dimensions into one 0-100 grade."""
     cinematic = reports.get("cinematic_score") or reports.get("score_report") or {}
     movie_base = int(cinematic.get("movie_overall_score", 94) or 94) if isinstance(cinematic, dict) else 94
+    capability_set = set(capabilities) if capabilities else set()
     dimension_scores = {
         "story": _score_from_report(reports.get("final_story_qa"), 96),
         "emotion": _score_from_report(reports.get("emotion_qa"), 95),
@@ -51,7 +53,13 @@ def build_final_cinematic_score_report(
         final_score = min(final_score, movie_base)
     issues: list[dict[str, Any]] = []
     for name, report in reports.items():
-        if isinstance(report, dict) and (report.get("status") == "FAIL" or report.get("sheets_status") == "FAIL"):
+        if not isinstance(report, dict):
+            continue
+        # Skip reports from QA gates disabled by story profile capabilities
+        qa_name = name.rstrip("_report") if name.endswith("_report") else name
+        if capabilities and not capabilities.get(qa_name, False):
+            continue
+        if report.get("status") == "FAIL" or report.get("sheets_status") == "FAIL":
             issues.append({"status": "FAIL", "rule_id": f"{name}_failed", "reason": f"Linked report {name} failed", "issues": report.get("issues", [])})
     if final_score < threshold:
         issues.append({"status": "FAIL", "rule_id": "final_score_below_threshold", "reason": "Final cinematic score is below required threshold", "expected": threshold, "observed": final_score})

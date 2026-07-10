@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.models import Script
+from app.models import Script, StoryStructure
 from app.services.beat_expansion_engine import build_expanded_scenes, mandatory_visual_elements
 from app.services.event_dependency_graph import build_event_dependency_graph
 from app.services.story_blueprint_engine import StoryBlueprintBeat, act_for_index, build_duration_plan
@@ -175,10 +175,15 @@ def _copy_asset_state(asset_state: dict[str, dict[str, Any]]) -> dict[str, dict[
     return {asset: dict(values) for asset, values in asset_state.items()}
 
 
-def _apply_asset_transition(asset_state: dict[str, dict[str, Any]], event: str) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+def _apply_asset_transition(
+    asset_state: dict[str, dict[str, Any]],
+    event: str,
+    asset_event_effects: dict[str, dict[str, dict[str, Any]]] | None = None,
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    event_effects = asset_event_effects if asset_event_effects is not None else ASSET_EVENT_EFFECTS
     next_state = _copy_asset_state(asset_state)
     transitions: list[dict[str, Any]] = []
-    for asset, changes in ASSET_EVENT_EFFECTS.get(event, {}).items():
+    for asset, changes in event_effects.get(event, {}).items():
         before = dict(next_state.get(asset, {"present": True}))
         after = dict(before)
         after.update(changes)
@@ -187,9 +192,10 @@ def _apply_asset_transition(asset_state: dict[str, dict[str, Any]], event: str) 
     return next_state, transitions
 
 
-def _visual_elements_from_transition(transition: dict[str, Any]) -> list[str]:
+def _visual_elements_from_transition(transition: dict[str, Any], asset_labels: dict[str, str] | None = None) -> list[str]:
+    labels = asset_labels if asset_labels is not None else ASSET_LABELS
     asset = str(transition.get("asset", ""))
-    label = ASSET_LABELS.get(asset, asset.replace("_", " "))
+    label = labels.get(asset, asset.replace("_", " "))
     before = transition.get("before", {}) or {}
     after = transition.get("after", {}) or {}
     elements: list[str] = []
@@ -207,9 +213,10 @@ def _visual_elements_from_transition(transition: dict[str, Any]) -> list[str]:
     return elements
 
 
-def _forbidden_elements_from_transition(transition: dict[str, Any]) -> list[str]:
+def _forbidden_elements_from_transition(transition: dict[str, Any], asset_labels: dict[str, str] | None = None) -> list[str]:
+    labels = asset_labels if asset_labels is not None else ASSET_LABELS
     asset = str(transition.get("asset", ""))
-    label = ASSET_LABELS.get(asset, asset.replace("_", " "))
+    label = labels.get(asset, asset.replace("_", " "))
     before = transition.get("before", {}) or {}
     after = transition.get("after", {}) or {}
     forbidden: list[str] = []
@@ -220,10 +227,11 @@ def _forbidden_elements_from_transition(transition: dict[str, Any]) -> list[str]
     return forbidden
 
 
-def _continuity_constraints_from_state(asset_state: dict[str, dict[str, Any]]) -> list[str]:
+def _continuity_constraints_from_state(asset_state: dict[str, dict[str, Any]], asset_labels: dict[str, str] | None = None) -> list[str]:
+    labels = asset_labels if asset_labels is not None else ASSET_LABELS
     constraints: list[str] = []
     for asset, state in asset_state.items():
-        label = ASSET_LABELS.get(asset, asset.replace("_", " "))
+        label = labels.get(asset, asset.replace("_", " "))
         if state.get("attached_to_prince") is False:
             constraints.append(f"{label} is not attached to the prince statue")
         if asset == "gold_leaf" and int(state.get("on_prince_percent", 100) or 0) < 100:
@@ -233,14 +241,22 @@ def _continuity_constraints_from_state(asset_state: dict[str, dict[str, Any]]) -
     return constraints
 
 
-def _scene_contract_for_beat(beat: dict[str, Any], before_state: dict[str, dict[str, Any]], after_state: dict[str, dict[str, Any]], transitions: list[dict[str, Any]]) -> dict[str, Any]:
+def _scene_contract_for_beat(
+    beat: dict[str, Any],
+    before_state: dict[str, dict[str, Any]],
+    after_state: dict[str, dict[str, Any]],
+    transitions: list[dict[str, Any]],
+    event_contract_refinements: dict[str, dict[str, Any]] | None = None,
+    asset_labels: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    refinements = event_contract_refinements if event_contract_refinements is not None else EVENT_CONTRACT_REFINEMENTS
     event = str(beat.get("event", "") or "")
-    refinement = EVENT_CONTRACT_REFINEMENTS.get(event, {})
+    refinement = refinements.get(event, {})
     transition_mandatory: list[str] = []
     transition_forbidden: list[str] = []
     for transition in transitions:
-        transition_mandatory.extend(_visual_elements_from_transition(transition))
-        transition_forbidden.extend(_forbidden_elements_from_transition(transition))
+        transition_mandatory.extend(_visual_elements_from_transition(transition, asset_labels))
+        transition_forbidden.extend(_forbidden_elements_from_transition(transition, asset_labels))
     mandatory = list(dict.fromkeys((beat.get("mandatory_visual_elements") or []) + transition_mandatory + list(refinement.get("mandatory_visual_elements", []))))
     forbidden = list(dict.fromkeys(transition_forbidden + list(refinement.get("forbidden_visual_elements", []))))
     visual_goal = str(beat.get("visual_anchor") or beat.get("visual_goal") or "")
@@ -248,7 +264,7 @@ def _scene_contract_for_beat(beat: dict[str, Any], before_state: dict[str, dict[
         visual_goal = f"{visual_goal}; {refinement['visual_goal_suffix']}"
     if transition_mandatory:
         visual_goal = f"{visual_goal}; audience clearly understands: {', '.join(transition_mandatory)}"
-    continuity_constraints = _continuity_constraints_from_state(after_state)
+    continuity_constraints = _continuity_constraints_from_state(after_state, asset_labels)
     continuity_constraints = list(dict.fromkeys(continuity_constraints + list(refinement.get("continuity_constraints", []))))
     return {
         "event": beat.get("event"),
@@ -266,36 +282,107 @@ def _scene_contract_for_beat(beat: dict[str, Any], before_state: dict[str, dict[
     }
 
 
-def _attach_scene_contracts(beats: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    asset_state = _copy_asset_state(INITIAL_ASSET_STATE)
+def _asset_contract_data_from_structure(structure: StoryStructure) -> dict[str, Any]:
+    """Derive generic asset contract tables from an LLM-extracted StoryStructure.
+
+    Mirrors the hardcoded Happy Prince tables (INITIAL_ASSET_STATE / ASSET_EVENT_EFFECTS /
+    ASSET_LABELS) but built from the story's own assets and per-event asset_transfers, so
+    the scene contracts and continuity ledger track real objects (rickshaw, seolleongtang).
+    """
+    initial_asset_state: dict[str, dict[str, Any]] = {}
+    asset_labels: dict[str, str] = {}
+    for asset in structure.assets:
+        holder = asset.initial_holder or "scene"
+        initial_asset_state[asset.id] = {
+            "present": True,
+            "current_holder": holder,
+            "origin_holder": holder,
+        }
+        asset_labels[asset.id] = asset.display_name or asset.id.replace("_", " ")
+
+    asset_event_effects: dict[str, dict[str, dict[str, Any]]] = {}
+    for event in structure.events:
+        effects: dict[str, dict[str, Any]] = {}
+        for transfer in event.asset_transfers:
+            asset_id = str(transfer.get("asset_id") or "").strip()
+            to = str(transfer.get("to") or "").strip()
+            if not asset_id:
+                continue
+            if to == "gone":
+                effects[asset_id] = {"present": False, "current_holder": "gone"}
+            elif to:
+                effects[asset_id] = {"present": True, "current_holder": to}
+        if effects:
+            asset_event_effects[event.id] = effects
+
+    return {
+        "initial_asset_state": initial_asset_state,
+        "asset_event_effects": asset_event_effects,
+        "asset_labels": asset_labels,
+        "event_contract_refinements": {},
+    }
+
+
+def _asset_contract_data_for_ruleset(ruleset: str | None, story_structure: StoryStructure | None = None) -> dict[str, Any]:
+    if ruleset == HAPPY_PRINCE_RULESET:
+        return {
+            "initial_asset_state": INITIAL_ASSET_STATE,
+            "asset_event_effects": ASSET_EVENT_EFFECTS,
+            "asset_labels": ASSET_LABELS,
+            "event_contract_refinements": EVENT_CONTRACT_REFINEMENTS,
+        }
+    if story_structure is not None and story_structure.assets:
+        return _asset_contract_data_from_structure(story_structure)
+    return {
+        "initial_asset_state": {},
+        "asset_event_effects": {},
+        "asset_labels": {},
+        "event_contract_refinements": {},
+    }
+
+
+def _attach_scene_contracts(beats: list[dict[str, Any]], ruleset: str | None = None, story_structure: StoryStructure | None = None) -> list[dict[str, Any]]:
+    contract_data = _asset_contract_data_for_ruleset(ruleset, story_structure)
+    asset_state = _copy_asset_state(contract_data["initial_asset_state"])
     for beat in beats:
         before = _copy_asset_state(asset_state)
-        asset_state, transitions = _apply_asset_transition(asset_state, str(beat.get("event", "") or ""))
+        asset_state, transitions = _apply_asset_transition(
+            asset_state,
+            str(beat.get("event", "") or ""),
+            contract_data["asset_event_effects"],
+        )
         after = _copy_asset_state(asset_state)
-        beat["scene_contract"] = _scene_contract_for_beat(beat, before, after, transitions)
+        beat["scene_contract"] = _scene_contract_for_beat(
+            beat,
+            before,
+            after,
+            transitions,
+            contract_data["event_contract_refinements"],
+            contract_data["asset_labels"],
+        )
     return beats
 
 
 GENERIC_CORE_BEATS = [
-    ("hook", "hook", "opening_hook", "Open with the central mystery or emotional question", [], [], "curiosity", "strong symbolic opening image"),
-    ("setup_world", "setup", "world_intro", "Introduce the world and main character", [], [], "hope", "clear establishing image"),
-    ("desire_or_problem", "setup", "central_problem", "Reveal the central desire or problem", [], [], "tension", "main character facing the problem"),
-    ("first_turn", "turn", "first_turn", "Show the first meaningful change", [], [], "concern", "clear turning point"),
-    ("sacrifice_or_choice", "sacrifice", "major_choice", "Show the key choice or sacrifice", [], [], "sacrifice", "focused choice scene"),
-    ("consequence", "consequence", "consequence", "Show the consequence of the choice", [], [], "reflection", "result of the choice"),
-    ("climax", "climax", "climax", "Reach the emotional climax", [], [], "awe", "high-emotion climax image"),
-    ("resolution", "resolution", "resolution", "Resolve the story meaning", [], [], "afterglow", "quiet final resolution"),
+    ("hook", "hook", "opening_hook", "Open with the central mystery or emotional question", [], [], "curiosity", "a striking visual moment that captures attention — dramatic lighting, unexpected angle, or bold color palette"),
+    ("setup_world", "setup", "world_intro", "Introduce the world and main character", [], [], "hope", "wide establishing shot of the story's setting with atmospheric details and mood"),
+    ("desire_or_problem", "setup", "central_problem", "Reveal the central desire or problem", [], [], "tension", "close-up on the character's face revealing the internal conflict or challenge"),
+    ("first_turn", "turn", "first_turn", "Show the first meaningful change", [], [], "concern", "a sudden shift in the scene — new character enters, weather changes, or perspective flips"),
+    ("sacrifice_or_choice", "sacrifice", "major_choice", "Show the key choice or sacrifice", [], [], "sacrifice", "tight framing on the decisive moment with dramatic contrast between light and shadow"),
+    ("consequence", "consequence", "consequence", "Show the consequence of the choice", [], [], "reflection", "a quieter, more intimate scene showing the emotional aftermath of the decision"),
+    ("climax", "climax", "climax", "Reach the emotional climax", [], [], "awe", "cinematic wide shot with dynamic composition capturing peak tension or revelation"),
+    ("resolution", "resolution", "resolution", "Resolve the story meaning", [], [], "afterglow", "gentle closing image with warm, calming tones and a sense of closure"),
 ]
 
 GENERIC_EXPANSION_BEATS = [
-    ("world_detail", "setup", "world_detail", "Deepen the world with a specific detail or atmosphere", [], [], "immersion", "atmospheric detail of the setting", "setup_world"),
-    ("character_depth", "setup", "character_depth", "Show the character's inner state before the problem", [], [], "empathy", "character in a reflective moment", "setup_world"),
-    ("problem_escalation", "turn", "problem_escalation", "The problem intensifies or a new obstacle appears", [], [], "tension", "rising conflict or obstacle", "desire_or_problem"),
-    ("ally_or_mentor", "relationship", "ally_encounter", "An ally, mentor, or friend appears", [], [], "warmth", "meeting with ally or mentor", "first_turn"),
-    ("internal_conflict", "emotional_aftermath", "internal_conflict", "The character wrestles with doubt or fear", [], [], "conflict", "character in internal struggle", "sacrifice_or_choice"),
-    ("consequence_ripple", "consequence", "consequence_ripple", "The consequence affects others or spreads", [], [], "reflection", "ripple effect of the action", "consequence"),
-    ("dark_moment", "emotional_aftermath", "dark_moment", "The lowest point before the climax", [], [], "despair", "dark moment before resolution", "climax"),
-    ("meaning_revealed", "symbol_reveal", "meaning_revealed", "The deeper meaning becomes clear", [], [], "insight", "symbolic revelation moment", "resolution"),
+    ("world_detail", "setup", "world_detail", "Deepen the world with a specific detail or atmosphere", [], [], "immersion", "close-up environmental detail — weather, texture, or atmosphere that sets the mood", "setup_world"),
+    ("character_depth", "setup", "character_depth", "Show the character's inner state before the problem", [], [], "empathy", "intimate portrait showing the character's emotional depth through expression and gesture", "setup_world"),
+    ("problem_escalation", "turn", "problem_escalation", "The problem intensifies or a new obstacle appears", [], [], "tension", "dynamic composition with rising action — movement, changing light, or new threat entering the frame", "desire_or_problem"),
+    ("ally_or_mentor", "relationship", "ally_encounter", "An ally, mentor, or friend appears", [], [], "warmth", "warm interaction scene between two characters with contrasting visual tones", "first_turn"),
+    ("internal_conflict", "emotional_aftermath", "internal_conflict", "The character wrestles with doubt or fear", [], [], "conflict", "dual-tone scene showing inner turmoil — shadow and light competing on the character", "sacrifice_or_choice"),
+    ("consequence_ripple", "consequence", "consequence_ripple", "The consequence affects others or spreads", [], [], "reflection", "wider shot showing the ripple of impact beyond the main character", "consequence"),
+    ("dark_moment", "emotional_aftermath", "dark_moment", "The lowest point before the climax", [], [], "despair", "bleak, desaturated scene with heavy shadows and sparse composition", "climax"),
+    ("meaning_revealed", "symbol_reveal", "meaning_revealed", "The deeper meaning becomes clear", [], [], "insight", "symbolic close-up — a small detail that reveals the story's deeper meaning", "resolution"),
 ]
 
 
@@ -326,17 +413,76 @@ def calculate_target_scene_count(duration_seconds: int) -> int:
 
 def _is_happy_prince_topic(topic: str, essence: str | None = None) -> bool:
     text = f"{topic or ''} {essence or ''}".replace(" ", "").lower()
-    return "행복한왕자" in text or "happyprince" in text or ("왕자" in text and ("제비" in text or "swallow" in text))
+    return "행복한왕자" in text or "happyprince" in text
 
 
 BeatTuple = tuple[str, str, str, str, list[str], list[str], str, str]
 ExpansionTuple = tuple[str, str, str, str, list[str], list[str], str, str, str]
 
 
-def _select_template(topic: str, essence: str | None = None) -> tuple[str, list[BeatTuple], list[ExpansionTuple]]:
+def _beat_type_for_event(event, index: int, total: int) -> str:
+    """Classify a structure event into a beat_type used for trimming priority."""
+    if event.asset_transfers:
+        return "asset_transfer"
+    act = (event.act or "").lower()
+    if index == 0 or act == "beginning":
+        return "hook" if index == 0 else "setup"
+    if index >= total - 1 or act == "ending":
+        return "resolution" if index >= total - 1 else "climax"
+    category = (event.category or "").lower()
+    if category == "consequence":
+        return "consequence"
+    return "turn"
+
+
+def _core_beats_from_structure(structure: StoryStructure) -> list[BeatTuple]:
+    """Turn an LLM-extracted StoryStructure into duration-engine core beats.
+
+    Data-driven replacement for GENERIC_CORE_BEATS / HAPPY_PRINCE_CORE_BEATS:
+    the beats are the story's own events, so long-form expansion redistributes
+    the real narrative instead of a fixed abstract skeleton.
+    """
+    beats: list[BeatTuple] = []
+    total = len(structure.events)
+    for index, event in enumerate(structure.events):
+        beat_type = _beat_type_for_event(event, index, total)
+        required_objects = list(event.required_objects)
+        for transfer in event.asset_transfers:
+            asset_id = str(transfer.get("asset_id") or "").strip()
+            if asset_id and asset_id not in required_objects:
+                required_objects.append(asset_id)
+        visual_goal = event.purpose or "a meaningful story moment"
+        beats.append((
+            event.id,
+            beat_type,
+            event.id,
+            event.purpose,
+            list(event.required_characters),
+            required_objects,
+            event.emotion or "neutral",
+            visual_goal,
+        ))
+    return beats
+
+
+def _select_template(
+    topic: str,
+    essence: str | None = None,
+    story_plan: dict[str, Any] | None = None,
+    story_structure: StoryStructure | None = None,
+) -> tuple[str, list[BeatTuple], list[ExpansionTuple]]:
     """Return (ruleset, core_beats, expansion_beats)."""
-    if _is_happy_prince_topic(topic, essence):
+    requested_ruleset = (story_plan or {}).get("ruleset")
+    is_happy = requested_ruleset == HAPPY_PRINCE_RULESET or (
+        not requested_ruleset and _is_happy_prince_topic(topic, essence)
+    )
+    if is_happy:
         return HAPPY_PRINCE_RULESET, HAPPY_PRINCE_CORE_BEATS, HAPPY_PRINCE_EXPANSION_BEATS
+    if story_structure is not None and story_structure.events:
+        ruleset = str(requested_ruleset or "generic")
+        return ruleset, _core_beats_from_structure(story_structure), GENERIC_EXPANSION_BEATS
+    if requested_ruleset:
+        return str(requested_ruleset), GENERIC_CORE_BEATS, GENERIC_EXPANSION_BEATS
     return "generic", GENERIC_CORE_BEATS, GENERIC_EXPANSION_BEATS
 
 
@@ -509,11 +655,12 @@ def build_story_blueprint(
     essence: str | None = None,
     script: Script | None = None,
     story_plan: dict[str, Any] | None = None,
+    story_structure: StoryStructure | None = None,
 ) -> dict[str, Any]:
     """Build a duration-aware Story Blueprint and expanded scene plan."""
     target_scene_count = calculate_target_scene_count(duration_seconds)
     plan = build_duration_plan(duration_seconds, target_scene_count)
-    ruleset, core_template, expansion_template = _select_template(topic, essence)
+    ruleset, core_template, expansion_template = _select_template(topic, essence, story_plan, story_structure)
     frozen_beats = _template_to_blueprint_beats(core_template)
     selected = _expanded_beats(core_template, expansion_template, target_scene_count)
     expanded_scenes = build_expanded_scenes(
@@ -528,7 +675,7 @@ def build_story_blueprint(
         _distribute_emotions(beats, duration_seconds)
         for beat in beats:
             beat["emotional_purpose"] = beat.get("emotion", beat.get("emotional_purpose", ""))
-    _attach_scene_contracts(beats)
+    _attach_scene_contracts(beats, ruleset, story_structure)
 
     non_setup_events = {
         b["event"] for b in beats
@@ -590,7 +737,7 @@ def retarget_story_blueprint_to_scene_count(story_blueprint: dict[str, Any], sce
                 beat["act"] = "middle"
             else:
                 beat["act"] = "ending"
-    story_blueprint["beats"] = _attach_scene_contracts(beats)
+    story_blueprint["beats"] = _attach_scene_contracts(beats, story_blueprint.get("ruleset"))
     qa = story_blueprint.setdefault("qa_expectations", {})
     qa["act_distribution"] = dict(plan.act_distribution)
     qa["require_parent_beat_id"] = True

@@ -26,7 +26,7 @@ EVENT_MARKERS = {
     "deliver_gold_leaf": ("gold", "금박", "poor", "가난", "people"),
     "swallow_dies": ("swallow", "제비", "die", "죽", "death", "farewell", "goodbye"),
     "lead_heart_remains": ("lead", "heart", "납", "심장"),
-    "heavenly_resolution": ("heaven", "angel", "천국", "하늘", "paradise", "redeem"),
+    "heavenly_resolution": ("heaven", "angel", "천국", "천상", "하늘", "영혼", "paradise", "redeem", "redemption", "구원", "환영"),
     # Expansion beat events
     "swallow_arrives": ("swallow", "제비", "arrive", "도착", "shelter", "쉴 곳"),
     "child_fever_detail": ("child", "아이", "fever", "열", "sick", "아픈"),
@@ -179,6 +179,8 @@ def build_image_story_alignment_report(
     beats = story_blueprint.get("beats", []) or []
     vision = _vision_by_scene(image_vision_qa_report)
 
+    is_generic = story_blueprint.get("ruleset") == "generic"
+
     for scene in script.scenes:
         scene_number = int(scene.scene_number)
         beat = beats[scene_number - 1] if scene_number - 1 < len(beats) else {}
@@ -217,8 +219,9 @@ def build_image_story_alignment_report(
                     event, vision.get(scene_number, {})
                 ), beat))
 
-        # Check 4: Visual goal in prompt
-        if isinstance(beat, dict) and beat.get("visual_goal"):
+        # Check 4: Visual goal in prompt. Generic blueprint goals are abstract
+        # scaffolding, not story-specific visual contracts.
+        if not is_generic and isinstance(beat, dict) and beat.get("visual_goal"):
             visual_goal_words = _visual_goal_markers(str(beat.get("visual_goal", "")))
             if visual_goal_words and not _has_any(prompt, visual_goal_words):
                 scene_issues.append(_with_parent(_issue(
@@ -227,8 +230,10 @@ def build_image_story_alignment_report(
                     beat.get("visual_goal"), prompt
                 ), beat))
 
-        # Check 6: mandatory visual elements in narration and image prompt
-        if isinstance(beat, dict):
+        # Check 6: mandatory visual elements in narration and image prompt.
+        # Generic profile must not require abstract scaffold words such as
+        # "strong", "establishing", or "final" to appear literally.
+        if not is_generic and isinstance(beat, dict):
             mandatory_elements = [item for item in (beat.get("mandatory_visual_elements") or []) if item]
             if mandatory_elements:
                 missing_from_narration = _missing_mandatory_elements(narration, mandatory_elements)

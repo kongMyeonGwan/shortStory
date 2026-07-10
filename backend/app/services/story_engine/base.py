@@ -1,7 +1,7 @@
 """Reusable Story Engine profile primitives."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from app.models import Script
@@ -43,6 +43,17 @@ class StoryProfile:
     vision_observation_fields: tuple[str, ...]
     drift_qa: Callable[[State, State, int], list[Issue]]
     final_story_qa: Callable[[Script, dict[str, Any], dict[str, Any]], list[Issue]]
+    display_name: str | None = None
+    description: str | None = None
+    detection_markers: dict[str, Any] = field(default_factory=dict)
+    planning: dict[str, Any] = field(default_factory=dict)
+    blueprint: dict[str, Any] = field(default_factory=dict)
+    state_schema: dict[str, Any] = field(default_factory=dict)
+    object_aliases: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    event_aliases: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    theme_expectations: dict[str, Any] = field(default_factory=dict)
+    qa_capabilities: dict[str, bool] = field(default_factory=dict)
+    image_prompt_constraints: dict[str, Any] = field(default_factory=dict)
 
 
 def noop_apply_event(_state: State, _event: Event) -> None:

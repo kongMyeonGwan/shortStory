@@ -120,4 +120,36 @@ def build_profile() -> StoryProfile:
         vision_observation_fields=VISION_OBSERVATION_FIELDS,
         drift_qa=lambda _scene_state, _observed_state, _scene_number: [],
         final_story_qa=lambda _script, _trace, _linked: [],
+        display_name="Happy Prince",
+        description="Production baseline profile for The Happy Prince.",
+        detection_markers={"positive_markers": ("행복한왕자", "happyprince", "happy prince")},
+        planning={
+            "central_question": "What remains when beauty is spent for love?",
+            "theme_statement": "True beauty is sacrificial compassion that outlives outward splendor.",
+            "emotional_line": {"opening": "curiosity", "rising": "compassion", "crisis": "sacrifice", "climax": "grief", "resolution": "redemption"},
+            "symbols": [
+                {"symbol_id": "ruby", "meaning": "first sacrifice becoming concrete charity"},
+                {"symbol_id": "sapphire", "meaning": "sight willingly given for others"},
+                {"symbol_id": "gold_leaf", "meaning": "public beauty transformed into help"},
+                {"symbol_id": "lead_heart", "meaning": "hidden goodness that cannot be destroyed"},
+            ],
+            "characters": [
+                {"character_id": "prince", "arc": ["beautiful", "generous", "stripped", "broken", "redeemed"]},
+                {"character_id": "swallow", "arc": ["wandering", "helper", "loyal", "dead", "redeemed"]},
+            ],
+        },
+        qa_capabilities={
+            "continuity": True,
+            "object_lifetime": True,
+            "state_drift": True,
+            "theme_drift": True,
+            "profile_specific_final_story": True,
+            "profile_specific_vision": True,
+            "happy_prince_final_story": True,
+        },
+        image_prompt_constraints={
+            "preserve_statue_identity": True,
+            "preserve_swallow_identity": True,
+            "track_story_assets": ("ruby", "left_sapphire", "right_sapphire", "gold_leaf", "lead_heart"),
+        },
     )

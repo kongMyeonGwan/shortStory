@@ -119,10 +119,11 @@ def _objects_touched_by_events(events: list[dict[str, Any]]) -> tuple[set[str], 
 def _prince_visible(observed_state: dict[str, Any]) -> bool:
     positions = observed_state.get("character_positions_observed") or {}
     prince_position = positions.get("prince") if isinstance(positions, dict) else None
+    hidden_positions = {"", "not_visible", "not visible", "none", "null", "unknown", "absent", "offscreen", "off-screen", "off_screen"}
     return bool(
         observed_state.get("fully_golden_statue")
         or observed_state.get("lead_exposed_visible")
-        or (prince_position and str(prince_position).lower() not in {"not_visible", "none", "null", "unknown"})
+        or (prince_position and str(prince_position).strip().lower() not in hidden_positions)
     )
 
 

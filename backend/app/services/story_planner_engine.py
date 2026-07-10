@@ -8,18 +8,27 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.models import Script, StoryStructure
 from app.services.story_continuity import HAPPY_PRINCE_RULESET, GENERIC_RULESET
+from app.services.story_engine.profiles import get_profile, list_profiles
 
 
 _HAPPY_PRINCE_ALIASES = ("행복한왕자", "happyprince")
 
 
 def _is_happy_prince(topic: str, essence: str | None = None, manual_story: str | None = None) -> bool:
-    compact = f"{topic or ''} {essence or ''} {manual_story or ''}".replace(" ", "").lower()
-    raw = f"{topic or ''} {essence or ''} {manual_story or ''}".lower()
-    return any(alias in compact for alias in _HAPPY_PRINCE_ALIASES) or (
-        ("왕자" in raw or "prince" in raw) and ("제비" in raw or "swallow" in raw)
-    )
+    return _resolve_profile(topic, essence, manual_story).ruleset == HAPPY_PRINCE_RULESET
+
+
+def _script_for_detection(topic: str, essence: str | None, manual_story: str | None) -> Script:
+    joined = "\n".join(part for part in (essence, manual_story) if part)
+    return Script(title=topic or "", character_sheet=joined, scenes=[])
+
+
+def _resolve_profile(topic: str, essence: str | None = None, manual_story: str | None = None, requested_ruleset: str | None = None):
+    if requested_ruleset:
+        return get_profile(requested_ruleset)
+    return get_profile(GENERIC_RULESET)
 
 
 def _density_expectations(duration_seconds: int) -> dict[str, Any]:
@@ -103,39 +112,110 @@ def _generic_events() -> list[dict[str, Any]]:
     ]
 
 
+def _events_from_structure(structure: StoryStructure) -> list[dict[str, Any]]:
+    """Convert an LLM-extracted StoryStructure into planner event dicts.
+
+    This is the data-driven replacement for the hardcoded _happy_prince_events():
+    the causal beats come from the story itself instead of a fixed template.
+
+    Defensive: the LLM sometimes puts asset ids or unknown names into
+    dependencies/consequences. Those must reference real event ids only, or the
+    event dependency graph breaks — so we drop any that aren't valid event ids.
+    """
+    valid_event_ids = {event.id for event in structure.events}
+    asset_ids = {asset.id for asset in structure.assets}
+
+    def _clean_links(links: list[str], self_id: str) -> list[str]:
+        cleaned: list[str] = []
+        for link in links:
+            link = str(link or "").strip()
+            if link and link != self_id and link in valid_event_ids and link not in cleaned:
+                cleaned.append(link)
+        return cleaned
+
+    events: list[dict[str, Any]] = []
+    for event in structure.events:
+        category = event.category or ("optional" if event.optional else "required")
+        # Collect the assets this event needs (declared + transferred).
+        required_objects = list(event.required_objects)
+        for transfer in event.asset_transfers:
+            asset_id = str(transfer.get("asset_id") or "").strip()
+            if asset_id and asset_id not in required_objects:
+                required_objects.append(asset_id)
+        # Keep only real asset ids in required_objects (drop hallucinated names).
+        required_objects = [obj for obj in required_objects if obj in asset_ids] if asset_ids else required_objects
+        events.append(_event(
+            event_id=event.id,
+            category=category,
+            act=event.act or "middle",
+            purpose=event.purpose,
+            emotion=event.emotion,
+            dependencies=_clean_links(list(event.dependencies), event.id),
+            consequences=_clean_links(list(event.consequences), event.id),
+            theme_tags=list(event.theme_tags),
+            symbol_tags=list(event.symbol_tags),
+            required_characters=list(event.required_characters),
+            required_objects=required_objects,
+            optional=event.optional,
+        ))
+    return events
+
+
+def _characters_from_structure(structure: StoryStructure) -> list[dict[str, Any]]:
+    if not structure.characters:
+        return [{"character_id": "main_character", "arc": ["introduced", "tested", "changed", "resolved"]}]
+    return [
+        {"character_id": character.id, "arc": ["introduced", "tested", "changed", "resolved"]}
+        for character in structure.characters
+    ]
+
+
+def _symbols_from_structure(structure: StoryStructure) -> list[dict[str, Any]]:
+    symbols: list[dict[str, Any]] = []
+    for asset in structure.assets:
+        meaning = ", ".join(asset.symbol_tags) if asset.symbol_tags else asset.display_name
+        symbols.append({"symbol_id": asset.id, "meaning": meaning})
+    if not symbols:
+        symbols = [{"symbol_id": "core_symbol", "meaning": "the story's recurring visual meaning"}]
+    return symbols
+
+
 def build_story_plan(
     duration_seconds: int,
     topic: str,
     essence: str | None = None,
     manual_story: str | None = None,
+    requested_ruleset: str | None = None,
+    story_structure: StoryStructure | None = None,
 ) -> dict[str, Any]:
     """Build a source-story plan before any scene expansion begins."""
-    is_happy = _is_happy_prince(topic, essence, manual_story)
-    ruleset = HAPPY_PRINCE_RULESET if is_happy else GENERIC_RULESET
-    events = _happy_prince_events() if is_happy else _generic_events()
+    profile = _resolve_profile(topic, essence, manual_story, requested_ruleset)
+    is_happy = profile.ruleset == HAPPY_PRINCE_RULESET
+    ruleset = profile.ruleset
+    use_structure = (not is_happy) and story_structure is not None and bool(story_structure.events)
+
+    if is_happy:
+        events = _happy_prince_events()
+    elif use_structure:
+        events = _events_from_structure(story_structure)
+    else:
+        events = _generic_events()
     required_events = [event["event_id"] for event in events if event.get("category") == "required"]
     optional_events = [event["event_id"] for event in events if event.get("optional")]
 
-    if is_happy:
-        central_question = "What remains when beauty is spent for love?"
-        theme_statement = "True beauty is sacrificial compassion that outlives outward splendor."
-        emotional_line = {"opening": "curiosity", "rising": "compassion", "crisis": "sacrifice", "climax": "grief", "resolution": "redemption"}
-        symbols = [
-            {"symbol_id": "ruby", "meaning": "first sacrifice becoming concrete charity"},
-            {"symbol_id": "sapphire", "meaning": "sight willingly given for others"},
-            {"symbol_id": "gold_leaf", "meaning": "public beauty transformed into help"},
-            {"symbol_id": "lead_heart", "meaning": "hidden goodness that cannot be destroyed"},
-        ]
-        characters = [
-            {"character_id": "prince", "arc": ["beautiful", "generous", "stripped", "broken", "redeemed"]},
-            {"character_id": "swallow", "arc": ["wandering", "helper", "loyal", "dead", "redeemed"]},
-        ]
+    planning = profile.planning or {}
+    if use_structure:
+        central_question = story_structure.central_question or planning.get("central_question", "What change gives this story its meaning?")
+        theme_statement = story_structure.theme_statement or planning.get("theme_statement", "The story should preserve its core transformation and consequence.")
+        emotional_line = story_structure.emotional_line or planning.get("emotional_line", {"opening": "curiosity", "rising": "tension", "crisis": "choice", "climax": "awe", "resolution": "afterglow"})
+        symbols = _symbols_from_structure(story_structure)
+        characters = _characters_from_structure(story_structure)
     else:
-        central_question = "What change gives this story its meaning?"
-        theme_statement = "The story should preserve its core transformation and consequence."
-        emotional_line = {"opening": "curiosity", "rising": "tension", "crisis": "choice", "climax": "awe", "resolution": "afterglow"}
-        symbols = [{"symbol_id": "core_symbol", "meaning": "the story's recurring visual meaning"}]
-        characters = [{"character_id": "main_character", "arc": ["introduced", "tested", "changed", "resolved"]}]
+        central_question = planning.get("central_question", "What change gives this story its meaning?")
+        theme_statement = planning.get("theme_statement", "The story should preserve its core transformation and consequence.")
+        emotional_line = planning.get("emotional_line", {"opening": "curiosity", "rising": "tension", "crisis": "choice", "climax": "awe", "resolution": "afterglow"})
+        symbols = planning.get("symbols", [{"symbol_id": "core_symbol", "meaning": "the story's recurring visual meaning"}])
+        characters = planning.get("characters", [{"character_id": "main_character", "arc": ["introduced", "tested", "changed", "resolved"]}])
 
     density = _density_expectations(duration_seconds)
     return {

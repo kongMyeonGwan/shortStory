@@ -12,7 +12,7 @@ class GenerateRequest(BaseModel):
     """User-submitted video generation request."""
     topic: str = Field(..., min_length=1, max_length=200, description="Video topic / keyword")
     language: str = Field(default="ko", description="Language code: 'ko' or 'en'")
-    duration_seconds: int = Field(default=60, ge=15, le=240, description="Target video duration in seconds")
+    duration_seconds: int = Field(default=60, ge=20, le=240, description="Target video duration in seconds")
     bgm_name: Optional[str] = Field(default="moonlight", description="BGM choice, or 'none'")
     use_crossfade: bool = Field(default=True, description="Whether to use crossfade transitions")
     crossfade_duration: float = Field(default=0.6, description="Crossfade transition duration in seconds")
@@ -20,6 +20,7 @@ class GenerateRequest(BaseModel):
     voice_speed_factor: float = Field(default=1.0, ge=0.5, le=2.0, description="Voice speed multiplier")
     bypass_validation: bool = Field(default=False, description="Bypass original work validation check")
     story: Optional[str] = Field(default=None, description="Custom manual story script to use directly")
+    story_profile: Optional[str] = Field(default=None, description="Optional Story Profile ruleset override")
 
 
 # ── Script ────────────────────────────────────────────────────
@@ -51,6 +52,58 @@ class Script(BaseModel):
     title: str
     character_sheet: Optional[str] = Field(default="", description="Description of the main character(s) for consistency across scene images")
     scenes: list[ScriptScene]
+
+
+# ── Story Structure ───────────────────────────────────────────
+# LLM-extracted, machine-consumable description of any source story.
+# This is the data-driven replacement for the hardcoded Happy Prince
+# event/asset tables. The story engine (planner, blueprint, continuity,
+# vision QA) reads this instead of per-story Python. Knowledge lives in
+# data (filled by the LLM); rules stay in code (generic invariants).
+class StoryAsset(BaseModel):
+    """A trackable object that can move between holders or disappear."""
+    id: str = Field(..., description="Stable snake_case identifier, e.g. 'rickshaw', 'seolleongtang'")
+    display_name: str = Field(..., description="Human/vision-facing label, e.g. 'wooden rickshaw'")
+    initial_holder: str = Field(default="scene", description="Who/what holds the asset at story start (character id or 'scene')")
+    transferable: bool = Field(default=True, description="Whether the asset can change holders during the story")
+    symbol_tags: list[str] = Field(default_factory=list, description="Thematic/symbolic meanings this asset carries")
+
+
+class StoryCharacter(BaseModel):
+    """A character whose lifecycle/role the engine should track."""
+    id: str = Field(..., description="Stable snake_case identifier, e.g. 'kim_cheom_ji'")
+    display_name: str = Field(..., description="Human/vision-facing label")
+    role: str = Field(default="supporting", description="'protagonist' | 'supporting' | 'antagonist'")
+    can_die: bool = Field(default=False, description="Whether this character can die (enables no-revival invariant)")
+
+
+class StoryEvent(BaseModel):
+    """One causally-placed story beat. Mirrors story_planner_engine._event()."""
+    id: str = Field(..., description="Stable snake_case identifier, e.g. 'wife_dies'")
+    category: str = Field(default="required", description="'required' | 'consequence' | 'optional'")
+    act: str = Field(..., description="'beginning' | 'middle' | 'ending'")
+    purpose: str = Field(..., description="What this event accomplishes in the story")
+    emotion: str = Field(..., description="Dominant emotion of the beat")
+    dependencies: list[str] = Field(default_factory=list, description="Event ids that must occur before this one")
+    consequences: list[str] = Field(default_factory=list, description="Event ids caused by this one")
+    asset_transfers: list[dict] = Field(default_factory=list, description="[{asset_id, to}] state changes this event produces")
+    theme_tags: list[str] = Field(default_factory=list, description="Theme ids advanced by this event")
+    symbol_tags: list[str] = Field(default_factory=list, description="Symbol ids activated by this event")
+    required_characters: list[str] = Field(default_factory=list, description="Character ids that must be present")
+    required_objects: list[str] = Field(default_factory=list, description="Asset ids that must be present")
+    optional: bool = Field(default=False, description="Whether this event may be compressed out under tight durations")
+
+
+class StoryStructure(BaseModel):
+    """Machine-readable plan of a source story, extracted by the LLM from the essence."""
+    ruleset: str = Field(default="generic", description="Story profile ruleset; 'generic' for structure-driven stories")
+    topic: Optional[str] = Field(default=None, description="Originating topic string")
+    central_question: str = Field(default="What change gives this story its meaning?", description="The story's driving dramatic question")
+    theme_statement: str = Field(default="Preserve the core transformation, consequence, and emotional resolution.", description="One-sentence thematic thesis")
+    emotional_line: dict = Field(default_factory=dict, description="Emotion per stage: opening/rising/crisis/climax/resolution")
+    assets: list[StoryAsset] = Field(default_factory=list)
+    characters: list[StoryCharacter] = Field(default_factory=list)
+    events: list[StoryEvent] = Field(default_factory=list)
 
 
 # ── Job Status ────────────────────────────────────────────────

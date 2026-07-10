@@ -37,6 +37,7 @@ class StreamGenerateRequest(BaseModel):
     voice_speed_factor: float = Field(default=1.0, description="Voice speed multiplier")
     bypass_validation: bool = Field(default=False, description="Bypass original work validation check")
     story: Optional[str] = Field(default=None, description="Custom manual story script")
+    story_profile: Optional[str] = Field(default=None, description="Optional Story Profile ruleset override")
 
 
 class FromJsonRequest(BaseModel):
@@ -90,6 +91,7 @@ async def stream_generation(request: StreamGenerateRequest, req: Request):
         voice_speed_factor=request.voice_speed_factor,
         bypass_validation=request.bypass_validation,
         story=request.story,
+        story_profile=request.story_profile,
     )
 
     async def event_generator():
@@ -145,6 +147,7 @@ async def start_background_generation(request: StreamGenerateRequest, background
         voice_speed_factor=request.voice_speed_factor,
         bypass_validation=request.bypass_validation,
         story=request.story,
+        story_profile=request.story_profile,
     )
 
     background_tasks.add_task(

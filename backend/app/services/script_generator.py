@@ -20,7 +20,7 @@ from typing import Optional
 from openai import AsyncOpenAI
 
 from app.config import settings
-from app.models import Script, ScriptScene
+from app.models import Script, ScriptScene, StoryStructure, StoryEvent
 from app.services.duration_scaling_engine import calculate_target_scene_count, concise_blueprint_for_prompt
 from app.services.beat_expansion_engine import element_aliases
 from app.services.story_continuity import extract_story_events, HAPPY_PRINCE_RULESET
@@ -1662,6 +1662,142 @@ async def analyze_topic_essence(topic: str, language: str = "ko", bypass_validat
             f"## 핵심 본질 및 팩트\n- {topic}의 주요 역사적/문화적 사실들을 근거로 합니다.\n\n"
             f"## 주요 교훈 및 핵심 가치\n- 주제에서 교훈적인 가치를 이끌어 냅니다.\n"
         )
+
+
+STORY_STRUCTURE_SYSTEM_PROMPT = (
+    "You are a story structure analyst for a short-form video pipeline. "
+    "Given an essence analysis of a source story, you extract a machine-readable structure that a "
+    "deterministic engine will use to track continuity across scenes and to verify generated images.\n\n"
+    "Extract THREE things faithfully from the source story:\n"
+    "1. assets — CONCRETE PHYSICAL objects that a viewer could point to in an image AND that visibly MOVE "
+    "between holders, are given away, or disappear during the story (e.g. a rickshaw, a bowl of seolleongtang soup, "
+    "a coin, a dandelion seed, a ruby). Include an object ONLY if its presence or location actually changes and "
+    "matters visually.\n"
+    "   - DO NOT include abstract concepts (love, hope, a dream, fate, time), emotions, relationships, or "
+    "ever-present scenery. If you cannot photograph it as a distinct handheld/placed object, it is NOT an asset.\n"
+    "   - DO NOT invent objects that are not in the source story. Prefer the story's real, specific props.\n"
+    "2. characters — people/creatures whose role or life state the story tracks. Mark can_die=true ONLY for "
+    "characters who actually die in the source story.\n"
+    "3. events — the causal beats in order. Each event names its act (beginning/middle/ending), its purpose, its "
+    "dominant emotion, which earlier events it depends on, and any asset_transfers it causes "
+    "(each transfer is {\"asset_id\": <id>, \"to\": <holder id or 'gone'>}).\n\n"
+    "ID RULES (critical — the engine matches beats and debugs by these ids):\n"
+    "- Every id MUST be a DESCRIPTIVE snake_case ascii phrase naming what it is, NEVER a generic index. "
+    "Good event ids: wife_dies, buys_seolleongtang, seed_sprouts, awakens_from_dream. "
+    "FORBIDDEN: event_1, event_2, e1, step3, beat_a. If you emit a numbered id you have failed the task.\n"
+    "- Asset ids name the object (seolleongtang, dandelion_seed); character ids name the character "
+    "(kim_cheom_ji, wife); holders are a character id, 'scene', or 'gone'.\n"
+    "CONTENT RULES:\n"
+    "- Preserve the original story's factual events and ending. Never invent a happy ending.\n"
+    "- to='gone' means the asset is destroyed/lost; otherwise 'to' must be a character id or 'scene'.\n"
+    "- EVENT COUNT: produce 10–14 DISTINCT events that each advance the plot with NEW information. "
+    "Downstream the video is expanded to many short scenes, so too few events forces dull repetition. "
+    "Break the story into its real granular beats: separate setup, the inciting moment, each rising step, "
+    "the turn, the crisis, the climax, and the resolution into their own events. Fewer than 8 events is a failure "
+    "UNLESS the source story is genuinely that short. Never merge two distinct plot movements into one event.\n"
+    "- Output ONLY a JSON object matching the requested schema. No prose."
+)
+
+
+def _story_structure_user_prompt(topic: str, essence: str) -> str:
+    return (
+        f"Source topic: {topic}\n\n"
+        f"Essence analysis:\n{essence}\n\n"
+        "Return a JSON object with EXACTLY these keys:\n"
+        "{\n"
+        '  "central_question": str,\n'
+        '  "theme_statement": str,\n'
+        '  "emotional_line": {"opening": str, "rising": str, "crisis": str, "climax": str, "resolution": str},\n'
+        '  "assets": [{"id": str, "display_name": str, "initial_holder": str, "transferable": bool, "symbol_tags": [str]}],\n'
+        '  "characters": [{"id": str, "display_name": str, "role": str, "can_die": bool}],\n'
+        '  "events": [{"id": str, "category": str, "act": str, "purpose": str, "emotion": str,\n'
+        '              "dependencies": [str], "consequences": [str],\n'
+        '              "asset_transfers": [{"asset_id": str, "to": str}],\n'
+        '              "theme_tags": [str], "symbol_tags": [str],\n'
+        '              "required_characters": [str], "required_objects": [str], "optional": bool}]\n'
+        "}\n"
+        "category is 'required' | 'consequence' | 'optional'. act is 'beginning' | 'middle' | 'ending'.\n"
+        "Every id must be a descriptive snake_case name (e.g. \"wife_falls_ill\", \"seolleongtang\"), "
+        "never \"event_1\" or other numbered placeholders.\n"
+        "Provide 10–14 distinct events (fewer only if the source story is truly that short); "
+        "each event must add new plot information, never restate a previous beat."
+    )
+
+
+def _fallback_story_structure(topic: str, ruleset: str = "generic") -> StoryStructure:
+    """Minimal, never-empty structure so the pipeline survives an extraction failure."""
+    return StoryStructure(
+        ruleset=ruleset,
+        topic=topic,
+        events=[
+            StoryEvent(id="opening_hook", category="required", act="beginning", purpose="Open the central emotional question", emotion="curiosity"),
+            StoryEvent(id="central_problem", category="required", act="middle", purpose="Reveal the central problem", emotion="tension", dependencies=["opening_hook"]),
+            StoryEvent(id="major_choice", category="required", act="middle", purpose="Show the key choice or sacrifice", emotion="sacrifice", dependencies=["central_problem"], consequences=["consequence"]),
+            StoryEvent(id="consequence", category="required", act="middle", purpose="Show the result of the choice", emotion="reflection", dependencies=["major_choice"]),
+            StoryEvent(id="climax", category="required", act="ending", purpose="Reach the emotional climax", emotion="awe", dependencies=["consequence"]),
+            StoryEvent(id="resolution", category="required", act="ending", purpose="Resolve the meaning", emotion="afterglow", dependencies=["climax"]),
+        ],
+    )
+
+
+async def extract_story_structure(
+    essence: str,
+    topic: str,
+    requested_ruleset: Optional[str] = None,
+) -> StoryStructure:
+    """
+    Extract a machine-consumable StoryStructure from the essence analysis.
+
+    This is the data-driven replacement for the hardcoded Happy Prince event/asset
+    tables: the LLM fills the knowledge, the engine enforces the rules. Returns a
+    generic-ruleset structure for any story. On failure, returns a minimal fallback
+    so the pipeline never dies (important for unattended n8n runs).
+
+    Happy Prince keeps its hardcoded event/asset tables, so structure extraction is
+    skipped for it — the planner/blueprint ignore the structure under that ruleset.
+    """
+    from app.services.story_engine.profiles import detect_profile, get_profile
+    from app.services.story_continuity import HAPPY_PRINCE_RULESET
+
+    if requested_ruleset:
+        resolved = get_profile(requested_ruleset).ruleset
+    else:
+        resolved = detect_profile(topic, Script(title=topic or "", character_sheet=essence or "", scenes=[])).ruleset
+    if resolved == HAPPY_PRINCE_RULESET:
+        logger.info("extract_story_structure skipped (happy_prince keeps hardcoded tables) topic=%s", topic)
+        return StoryStructure(ruleset=HAPPY_PRINCE_RULESET, topic=topic)
+
+    if not essence or "원작 정보 부족" in essence:
+        return _fallback_story_structure(topic)
+
+    try:
+        model = settings.structure_model
+        logger.info("LLM route=structure model=%s function=extract_story_structure", model)
+        response = await client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": STORY_STRUCTURE_SYSTEM_PROMPT},
+                {"role": "user", "content": _story_structure_user_prompt(topic, essence)},
+            ],
+            temperature=0.3,
+            response_format={"type": "json_object"},
+        )
+        raw = response.choices[0].message.content or ""
+        data = json.loads(raw)
+        data["ruleset"] = "generic"
+        data.setdefault("topic", topic)
+        structure = StoryStructure.model_validate(data)
+        if not structure.events:
+            logger.warning("extract_story_structure returned no events; using fallback for topic=%s", topic)
+            return _fallback_story_structure(topic)
+        logger.info(
+            "extract_story_structure OK topic=%s assets=%d characters=%d events=%d",
+            topic, len(structure.assets), len(structure.characters), len(structure.events),
+        )
+        return structure
+    except Exception as e:
+        logger.error("Failed to extract story structure for topic=%s: %s", topic, e)
+        return _fallback_story_structure(topic)
 
 
 def convert_numbers_to_hangul(text: str) -> str:

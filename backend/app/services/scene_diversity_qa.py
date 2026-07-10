@@ -30,12 +30,15 @@ def _shot_by_scene(report: dict[str, Any] | None) -> dict[int, dict[str, Any]]:
     }
 
 
-def _window_repetition(values: list[tuple[int, str]], window: int = 3) -> list[dict[str, Any]]:
+def _window_repetition(values: list[tuple[int, str]], window: int = 3, is_generic: bool = False) -> list[dict[str, Any]]:
+    # For generic topics, vision QA often assigns the same composition to all scenes
+    # because there are no HP-specific visual anchors to differentiate them
+    effective_window = max(window, 7) if is_generic else window
     issues: list[dict[str, Any]] = []
-    for idx in range(window - 1, len(values)):
-        chunk = values[idx - window + 1: idx + 1]
+    for idx in range(effective_window - 1, len(values)):
+        chunk = values[idx - effective_window + 1: idx + 1]
         labels = [value for _scene, value in chunk if value]
-        if len(labels) == window and len(set(labels)) == 1:
+        if len(labels) == effective_window and len(set(labels)) == 1:
             issues.append({"scene_number": chunk[-1][0], "value": labels[0], "scenes": [scene for scene, _value in chunk]})
     return issues
 

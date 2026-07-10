@@ -113,7 +113,6 @@ GENERIC_OBJECTS = {
     "crown": ("crown", "왕관"),
     "letter": ("letter", "note", "편지"),
     "key": ("key", "열쇠"),
-    "flower": ("flower", "rose", "꽃", "장미"),
     "ring": ("ring", "반지"),
     "cross": ("cross", "crucifix", "십자가"),
     "book": ("book", "책"),
@@ -292,11 +291,14 @@ def _scene_context_map(story_blueprint: dict[str, Any] | None) -> dict[int, dict
             continue
         if scene_number <= 0:
             continue
+        scene_contract = beat.get("scene_contract") or {}
         contexts[scene_number] = {
             "beat_type": beat.get("beat_type"),
             "scene_role": beat.get("scene_role"),
             "event": beat.get("event"),
             "parent_beat_id": beat.get("parent_beat_id"),
+            "asset_state_after": scene_contract.get("asset_state_after") or {},
+            "asset_transitions": scene_contract.get("asset_transitions") or [],
         }
     return contexts
 
@@ -311,15 +313,38 @@ def detect_story_ruleset(topic: str, script: Script) -> str | None:
     compact = joined.replace(" ", "").lower()
     if any(marker in compact for marker in ("행복한왕자", "happyprince")):
         return HAPPY_PRINCE_RULESET
-    if ("swallow" in compact or "제비" in compact) and ("ruby" in compact or "sapphire" in compact or "동상" in compact):
-        return HAPPY_PRINCE_RULESET
     return GENERIC_RULESET
 
 
-def _initial_state(ruleset: str | None) -> dict[str, Any]:
+def _empty_generic_state() -> dict[str, Any]:
+    return {"character_state": {}, "asset_state": {}, "event_state": {}, "emotion_state": {}, "relationship_state": {}, "memory_state": {}, "consequence_state": {}, "theme_state": {}, "symbol_state": {}, "character_arc_state": {}, "callback_state": {}, "objects": {}, "characters": {}}
+
+
+def _initial_state(ruleset: str | None, story_structure: Any | None = None) -> dict[str, Any]:
     if ruleset == HAPPY_PRINCE_RULESET:
         return deepcopy(HAPPY_PRINCE_INITIAL_STATE)
-    return {"character_state": {}, "asset_state": {}, "event_state": {}, "emotion_state": {}, "relationship_state": {}, "memory_state": {}, "consequence_state": {}, "theme_state": {}, "symbol_state": {}, "character_arc_state": {}, "callback_state": {}, "objects": {}, "characters": {}}
+    state = _empty_generic_state()
+    if story_structure is not None:
+        # Seed asset/character state from the LLM-extracted structure so the ledger
+        # tracks the story's real objects and people (rickshaw, kim_cheom_ji).
+        for asset in getattr(story_structure, "assets", []) or []:
+            holder = asset.initial_holder or "scene"
+            state["asset_state"][asset.id] = {
+                "present": True,
+                "current_holder": holder,
+                "origin_holder": holder,
+                "display_name": asset.display_name,
+                "history": [],
+            }
+        for character in getattr(story_structure, "characters", []) or []:
+            state["character_state"][character.id] = {
+                "present": True,
+                "alive": True,
+                "can_die": bool(character.can_die),
+                "role": character.role,
+                "display_name": character.display_name,
+            }
+    return state
 
 
 def _event(event_type: str, scene_number: int, source_text: str, state_delta: dict[str, Any], confidence: float = 0.95) -> dict[str, Any]:
@@ -420,7 +445,7 @@ def extract_story_events(scene: Any, ruleset: str, state_before: dict[str, Any] 
                 events.append(_event("remove_sapphire_sequence", scene_number, sapphire_source_text, {"right_sapphire": False}))
 
     swallow_death_or_farewell = _has_any(source_text, (
-        "제비는 죽", "제비가 죽", "swallow died", "dead swallow", "최후", "숨을 거두", "죽고",
+        "제비는 죽", "제비가 죽", "죽었", "죽었습니다", "swallow died", "dead swallow", "lifeless swallow", "최후", "숨을 거두", "죽고",
         "잠들었", "영원한 안식", "발치에 잠들", "안식을 찾", "생을 마쳤", "이별", "마감",
     )) and _has_any(source_text, ("제비", "swallow"))
 
@@ -451,7 +476,10 @@ def extract_story_events(scene: Any, ruleset: str, state_before: dict[str, Any] 
     gold_leaf_zero_in_visual_state = _has_any(visual_state, gold_leaf_zero_markers)
     gold_leaf_zero_in_narration = _has_any(narration, gold_leaf_zero_markers)
     if allow_gold_leaf_removal and not swallow_death_or_farewell and current_gold_leaf > 0 and (gold_leaf_zero_in_visual_state or (not suppress_narration_asset_events and gold_leaf_zero_in_narration)):
-        events.append(_event("remove_gold_leaf", scene_number, visual_state if gold_leaf_zero_in_visual_state else source_text, {"gold_leaf_delta": -current_gold_leaf, "prince_beauty_level_delta": -40}))
+        event_text = visual_state if gold_leaf_zero_in_visual_state else source_text
+        percent_match = re.search(r"(\d{1,3})\s*%\s*gold leaf remains on prince", event_text.lower())
+        target_gold_leaf = max(0, min(100, int(percent_match.group(1)))) if percent_match else 0
+        events.append(_event("remove_gold_leaf", scene_number, event_text, {"gold_leaf_delta": target_gold_leaf - current_gold_leaf, "prince_beauty_level_delta": -40}))
     elif allow_gold_leaf_removal and not suppress_narration_asset_events and not swallow_death_or_farewell and current_gold_leaf > 0 and not gold_leaf_result_context and event_source_text and _has_removal_context(event_source_text) and _has_any(event_source_text, ("gold leaf", "gold leaves", "gold plating", "gold piece", "gold pieces", "황금잎", "금박", "황금 조각", "황금조각", "금 조각", "금조각", "겉의 금", "황금", "금이", "gold", "장식")):
         events.append(_event("remove_gold_leaf", scene_number, event_source_text, {"gold_leaf_delta": -30, "prince_beauty_level_delta": -20}))
     elif allow_gold_leaf_removal and not swallow_death_or_farewell and current_gold_leaf > 0 and _has_any(visual_state, ("almost no gold", "no gold", "barely any gold", "거의 금", "금도 모두 사라", "금박 없음")):
@@ -1096,16 +1124,43 @@ def _clamp_happy_prince_invariants(before: dict[str, Any], after: dict[str, Any]
         after_prince["lead_exposed"] = True
 
 
-def build_story_state_trace(script: Script, topic: str = "", story_blueprint: dict[str, Any] | None = None) -> dict[str, Any]:
-    ruleset = detect_story_ruleset(topic, script)
-    state = _initial_state(ruleset)
+def _apply_blueprint_asset_state(state: dict[str, Any], scene_context: dict[str, Any] | None) -> None:
+    """Trust the blueprint's deterministic asset_state_after for generic stories.
+
+    The duration engine already computed exact holder transitions from the
+    structure's asset_transfers, so we sync the ledger to it instead of parsing
+    narration. This keeps continuity/vision QA anchored to real object movement.
+    """
+    if not isinstance(scene_context, dict):
+        return
+    asset_state_after = scene_context.get("asset_state_after") or {}
+    if not isinstance(asset_state_after, dict):
+        return
+    ledger_assets = state.setdefault("asset_state", {})
+    for asset_id, contract_state in asset_state_after.items():
+        if not isinstance(contract_state, dict):
+            continue
+        asset = ledger_assets.setdefault(asset_id, {"present": True, "history": []})
+        holder = contract_state.get("current_holder")
+        present = contract_state.get("present", True)
+        prev_holder = asset.get("current_holder")
+        if holder is not None and holder != prev_holder:
+            asset.setdefault("history", []).append({"from": prev_holder, "to": holder})
+            asset["current_holder"] = holder
+        asset["present"] = bool(present)
+
+
+def build_story_state_trace(script: Script, topic: str = "", story_blueprint: dict[str, Any] | None = None, story_structure: Any | None = None) -> dict[str, Any]:
+    ruleset = (story_blueprint or {}).get("ruleset") or detect_story_ruleset(topic, script)
+    state = _initial_state(ruleset, story_structure)
     scene_contexts = _scene_context_map(story_blueprint)
     scenes: list[dict[str, Any]] = []
 
     for scene in script.scenes:
         before = deepcopy(state)
         scene_number = int(scene.scene_number)
-        events = extract_story_events(scene, ruleset, before, scene_context=scene_contexts.get(scene_number))
+        scene_context = scene_contexts.get(scene_number)
+        events = extract_story_events(scene, ruleset, before, scene_context=scene_context)
         for event in events:
             _apply_event(state, event)
         if ruleset == HAPPY_PRINCE_RULESET:
@@ -1113,6 +1168,7 @@ def build_story_state_trace(script: Script, topic: str = "", story_blueprint: di
             _sync_prince_beauty_symbol(state)
             _sync_asset_state_to_object_state(state)
         else:
+            _apply_blueprint_asset_state(state, scene_context)
             for object_id in list(state.get("objects", {}).keys()):
                 _object_entry(state, object_id)
         _advance_memory_clock(state, int(scene.scene_number))
@@ -1126,7 +1182,7 @@ def build_story_state_trace(script: Script, topic: str = "", story_blueprint: di
 
     return {
         "ruleset": ruleset,
-        "initial_state": _initial_state(ruleset),
+        "initial_state": _initial_state(ruleset, story_structure),
         "scene_states": scenes,
         "final_state": deepcopy(state),
     }

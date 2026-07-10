@@ -31,7 +31,7 @@ def evaluate_scene_theme_drift(scene_state: dict[str, Any], scene_text: str, sce
         issues.append(_issue(scene_number, "theme_drift_compassion", "Established compassion theme was contradicted by cruel/indifferent scene content", {"compassion_min": 2}, scene_text))
     if int(theme_state.get("charity", 0) or 0) >= 2 and _has_any(scene_text, ("hoard", "hoarding", "greed", "greedy", "독차지", "탐욕")):
         issues.append(_issue(scene_number, "theme_drift_charity", "Established charity theme was contradicted by greed/hoarding scene content", {"charity_min": 2}, scene_text))
-    if int(theme_state.get("love", 0) or 0) >= 1 and _has_any(scene_text, ("emotionally disconnected", "no bond", "unrelated", "cold", "정서적으로 단절", "상관없는")):
+    if int(theme_state.get("love", 0) or 0) >= 1 and _has_any(scene_text, ("emotionally disconnected", "no bond", "unrelated", "cold-hearted", "emotionally cold", "정서적으로 단절", "상관없는")):
         issues.append(_issue(scene_number, "theme_drift_love", "Established love theme was contradicted by emotional disconnection", {"love_min": 1}, scene_text))
     if int(theme_state.get("redemption", 0) or 0) >= 2 and _has_any(scene_text, ("meaningless", "nihilistic", "random ending", "허무", "무의미", "뜬금없는 결말")):
         issues.append(_issue(scene_number, "theme_drift_redemption", "Established redemption theme was contradicted by meaningless/nihilistic ending content", {"redemption_min": 2}, scene_text))

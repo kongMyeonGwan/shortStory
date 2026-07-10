@@ -61,8 +61,17 @@ def _time_observation_relevant(curr_observed: dict[str, Any], events: list[dict[
     return False
 
 
+def _canonical_location_label(value: Any) -> str:
+    location = str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if location in {"city_square", "town_square", "urban_square", "public_square", "plaza", "square", "cityscape"}:
+        return "city_square"
+    if location in {"room", "indoor", "indoors", "interior", "bedroom"}:
+        return "room"
+    return location
+
+
 def _location_observation_relevant(curr_observed: dict[str, Any], events: list[dict[str, Any]]) -> bool:
-    observed_location = str(_state_value(curr_observed, "location", "") or "").lower()
+    observed_location = _canonical_location_label(_state_value(curr_observed, "location", ""))
     positions = curr_observed.get("character_positions_observed") or {}
     prince_visible = isinstance(positions, dict) and str(positions.get("prince", "")).lower() not in {"", "none", "null", "not_visible", "unknown", "absent", "offscreen", "off-screen", "off_screen"}
     swallow_visible = isinstance(positions, dict) and str(positions.get("swallow", "")).lower() not in {"", "none", "null", "not_visible", "unknown", "absent", "offscreen", "off-screen", "off_screen"}

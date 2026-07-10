@@ -745,7 +745,7 @@ async def generate_single_image(
                 prompt=prompt,
                 n=1,
                 size="1024x1792",  # Native 9:16 portrait
-                quality="medium",
+                quality="low",
             )
             image_data = response.data[0]
 

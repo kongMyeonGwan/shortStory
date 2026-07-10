@@ -44,6 +44,17 @@ class TestStoryEngineProfiles(unittest.TestCase):
 
     def test_get_profile_unknown_returns_generic(self):
         self.assertEqual(get_profile("missing").ruleset, "generic")
+
+    def test_generic_profile_is_story_neutral(self):
+        profile = get_profile("generic")
+
+        self.assertNotIn("ruby_attached_to_prince", profile.vision_observation_fields)
+        self.assertIn("gift", profile.object_aliases)
+        self.assertIn("object_transferred", {event["event_type"] for event in profile.extract_events(
+            ScriptScene(scene_number=2, narration="그는 선물을 건네주었어요", image_prompt="a gift is delivered"),
+            profile.initial_state(),
+        )})
+
     def test_happy_prince_initial_state_has_ownership_and_emotion(self):
         state = get_profile("happy_prince").initial_state()
 

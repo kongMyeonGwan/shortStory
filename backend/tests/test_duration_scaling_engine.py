@@ -210,6 +210,28 @@ class TestGenericBlueprint(unittest.TestCase):
         beat_ids = [b["beat_id"] for b in bp["beats"]]
         self.assertEqual(len(beat_ids), len(set(beat_ids)))
 
+    def test_generic_blueprint_has_no_happy_prince_assets_or_contracts(self):
+        bp = build_story_blueprint(60, "운수 좋은 날", story_plan={"ruleset": "generic"})
+
+        self.assertEqual(bp["ruleset"], "generic")
+        forbidden = {"ruby", "left_sapphire", "right_sapphire", "gold_leaf", "lead_heart", "swallow", "prince"}
+        events = {beat["event"] for beat in bp["beats"]}
+        self.assertTrue(forbidden.isdisjoint(events))
+        for beat in bp["beats"]:
+            contract = beat["scene_contract"]
+            self.assertEqual(contract["asset_state_before"], {})
+            self.assertEqual(contract["asset_state_after"], {})
+            self.assertEqual(contract["asset_transitions"], [])
+            contract_text = str(contract).lower()
+            for token in forbidden:
+                self.assertNotIn(token, contract_text)
+
+    def test_story_plan_ruleset_overrides_topic_detection(self):
+        bp = build_story_blueprint(60, "행복한 왕자", story_plan={"ruleset": "generic"})
+
+        self.assertEqual(bp["ruleset"], "generic")
+        self.assertNotIn("remove_ruby", {beat["event"] for beat in bp["beats"]})
+
 
 class TestBeatExpansion(unittest.TestCase):
     """Test the _expanded_beats function directly."""

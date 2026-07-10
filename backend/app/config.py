@@ -22,7 +22,10 @@ class Settings(BaseSettings):
     llm_model: str = "gpt-4o"
     thinking_model: str = "gpt-4o"
     formatting_model: str = "gpt-4o-mini"
-    image_model: str = "gpt-image-2"
+    # Cheap model for structured-extraction / JSON tasks during testing.
+    # Override via STRUCTURE_MODEL env var; switch back to thinking_model for production quality.
+    structure_model: str = "gpt-4o-mini"
+    image_model: str = "gpt-image-1-mini"
     tts_model: str = "eleven_flash_v2_5"
 
     # ── Output ────────────────────────────────────────────────

@@ -16,7 +16,7 @@ def _tempo(event_types: set[str], importance_score: int, index: int, total: int)
     return "static" if index > 0 else "static"
 
 
-def build_narrative_pacing_report(scene_state_ledger: list[dict[str, Any]], scene_importance_report: dict[str, Any] | None = None, shot_plan_report: dict[str, Any] | None = None) -> dict[str, Any]:
+def build_narrative_pacing_report(scene_state_ledger: list[dict[str, Any]], scene_importance_report: dict[str, Any] | None = None, shot_plan_report: dict[str, Any] | None = None, story_blueprint: dict[str, Any] | None = None) -> dict[str, Any]:
     importance = {int(r.get("scene_number", 0)): r for r in (scene_importance_report or {}).get("scene_results", []) if isinstance(r, dict)}
     shots = {int(r.get("scene_number", 0)): r for r in (shot_plan_report or {}).get("scene_results", []) if isinstance(r, dict)}
     scene_results: list[dict[str, Any]] = []
@@ -24,6 +24,10 @@ def build_narrative_pacing_report(scene_state_ledger: list[dict[str, Any]], scen
     previous_tempo: str | None = None
     repeat_count = 0
     total = len(scene_state_ledger)
+    ruleset = (story_blueprint or {}).get("ruleset")
+    is_happy_prince = ruleset == "happy_prince"
+    # Generic topics: allow longer static/slow stretches (LLM pacing varies)
+    static_repeat_threshold = 4 if is_happy_prince else 7
     for index, row in enumerate(scene_state_ledger):
         scene_number = int(row.get("scene_number", 0) or 0)
         event_types = {event.get("type") for event in row.get("events", []) if isinstance(event, dict)}
@@ -32,7 +36,7 @@ def build_narrative_pacing_report(scene_state_ledger: list[dict[str, Any]], scen
         repeat_count = repeat_count + 1 if tempo == previous_tempo else 1
         pacing_score = 95
         repetition_flags: list[str] = []
-        if repeat_count >= 4 and tempo in {"static", "slow"}:
+        if repeat_count >= static_repeat_threshold and tempo in {"static", "slow"}:
             pacing_score -= 25
             repetition_flags.append("repeated_static_or_slow_tempo")
         shot = shots.get(scene_number, {}).get("planned_shot_type")

@@ -58,8 +58,8 @@ def evaluate_scene_state_drift(scene_state: dict[str, Any], observed_state: dict
     positions = positions if isinstance(positions, dict) else {}
     prince_pos = str(positions.get("prince", "") or "").lower()
     swallow_pos = str(positions.get("swallow", "") or "").lower()
-    prince_visible = not has_positions or prince_pos not in {"", "none", "null", "not_visible", "absent"}
-    swallow_visible = not has_positions or swallow_pos not in {"", "none", "null", "not_visible", "absent"}
+    prince_visible = not has_positions or prince_pos not in {"", "none", "null", "not_visible", "not visible", "absent", "offscreen", "off-screen", "off_screen"}
+    swallow_visible = not has_positions or swallow_pos not in {"", "none", "null", "not_visible", "not visible", "absent", "offscreen", "off-screen", "off_screen"}
     both_visible = prince_visible and swallow_visible
     if both_visible and (committed or loyalty_level >= 90) and observed_state.get("prince_swallow_close_together") is False:
         issues.append(_issue(scene_number, "state_drift_relationship_not_close", "relationship_state requires a close committed prince-swallow bond but vision shows they are not close", {"swallow_committed_to_prince": committed, "loyalty_level": loyalty_level}, {"prince_swallow_close_together": False}))

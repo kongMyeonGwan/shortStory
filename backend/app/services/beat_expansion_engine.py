@@ -48,6 +48,7 @@ _CHARACTER_ALIASES = {
 _STOPWORDS = {
     "a", "an", "and", "as", "at", "by", "for", "from", "in", "into", "of", "on", "the", "to", "with",
     "close", "up", "scene", "image", "framing", "shot", "view", "soft", "warm", "quiet", "clear",
+    "strong", "establishing", "symbolic", "lingering", "atmosphere", "focused", "clear",
 }
 
 
@@ -110,10 +111,11 @@ def mandatory_visual_elements(
         if canonical not in elements:
             elements.append(canonical)
 
-    if not elements:
-        for item in _visual_keywords(visual_goal, limit=1):
-            if item not in elements:
-                elements.append(item)
+    # If neither objects nor characters are known, leave mandatory elements empty.
+    # Generic templates don't know story-specific entities, so keyword extraction
+    # from the visual_goal would produce unreliable scaffold words (e.g., "strong",
+    # "establishing", "main") that will always mismatch actual narration.
+    # HP-specific event_defaults below handle named events that need explicit objects.
 
     # For named Happy Prince events, keep the central object/person explicit even
     # if the template forgot to include it as a required object.
@@ -160,10 +162,10 @@ def _anchor_for_role(role: str, event: str, visual_goal: str, parent_beat_id: st
     if role == "event":
         return visual_goal
     if role == "emotion":
-        return f"emotional aftermath around {visual_goal}"
+        return f"emotional aftermath of {event}: {visual_goal}"
     if role == "symbol":
-        return f"symbolic focus on {visual_goal}"
-    return f"lingering atmosphere around {visual_goal}"
+        return f"symbolic focus on {event}: {visual_goal}"
+    return visual_goal
 
 
 def _unique_scene_values(role: str, emotional_purpose: str, visual_anchor: str, scene_number: int, seen: set[tuple[str, str, str]]) -> tuple[str, str]:
