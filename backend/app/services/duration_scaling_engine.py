@@ -404,7 +404,10 @@ def calculate_target_scene_count(duration_seconds: int) -> int:
         return max(18, min(22, base))
     if duration_seconds <= 200:
         return max(27, min(32, base))
-    return max(36, min(40, base))
+    # Long-form (> 200s): keep scaling continuously so 10-15 min stories get
+    # proportional scene density instead of flattening at ~40 scenes. Target
+    # ~15s per scene above the 200s band to keep image/TTS cost reasonable.
+    return max(36, int(round(duration_seconds / 15.0)))
 
 
 # ════════════════════════════════════════════════════════════════
@@ -636,13 +639,31 @@ def _template_to_blueprint_beats(core_template: list[BeatTuple]) -> list[StoryBl
 
 
 def _min_distinct_events(duration_seconds: int) -> int:
-    if duration_seconds <= 65:
-        return 5
-    if duration_seconds <= 95:
-        return 8
-    if duration_seconds <= 150:
-        return 12
-    return 15
+    # The requirement must never exceed the number of scenes we actually generate,
+    # or short videos become impossible (e.g. a 20s video makes 3 scenes but the old
+    # flat "5" required 5 distinct events → guaranteed QA failure). Cap the target at
+    # the scene count so a 3-scene video needs at most 3 distinct events.
+    #
+    # Bands are keyed on *effective* seconds. A nominal 60s video becomes ~66-78s
+    # effective once voice_speed_factor (>1.0) is applied, so the "60s tier" must
+    # extend past 65s — otherwise a plain 60s request lands in the long-form band
+    # and demands 8 distinct events, which a well-formed 7-beat 60s story cannot
+    # satisfy (a scene reuses events; distinct-event *types* stay ~5-7). Ramp the
+    # requirement gradually rather than jumping 5→8 at a hard 65s cliff.
+    if duration_seconds <= 85:
+        base = 6
+    elif duration_seconds <= 120:
+        base = 8
+    elif duration_seconds <= 180:
+        base = 12
+    elif duration_seconds <= 300:
+        base = 15
+    else:
+        # Long-form: ~1 distinct event per 20s so a 10-15 min story keeps a
+        # steadily growing set of events (still capped at scene_count below).
+        base = int(round(duration_seconds / 20.0))
+    scene_count = calculate_target_scene_count(duration_seconds)
+    return max(1, min(base, scene_count))
 
 
 # ════════════════════════════════════════════════════════════════
@@ -656,9 +677,18 @@ def build_story_blueprint(
     script: Script | None = None,
     story_plan: dict[str, Any] | None = None,
     story_structure: StoryStructure | None = None,
+    voice_speed_factor: float = 1.0,
 ) -> dict[str, Any]:
-    """Build a duration-aware Story Blueprint and expanded scene plan."""
-    target_scene_count = calculate_target_scene_count(duration_seconds)
+    """Build a duration-aware Story Blueprint and expanded scene plan.
+
+    Scene count follows the EFFECTIVE duration (duration × voice_speed_factor): at a
+    faster playback speed more narration is spoken in the same wall-clock time, so
+    the story needs proportionally more scenes to actually fill the requested
+    seconds. This value flows into script generation and every duration QA gate, so
+    they all stay consistent.
+    """
+    effective_seconds = max(1, int(round(duration_seconds * max(0.1, voice_speed_factor))))
+    target_scene_count = calculate_target_scene_count(effective_seconds)
     plan = build_duration_plan(duration_seconds, target_scene_count)
     ruleset, core_template, expansion_template = _select_template(topic, essence, story_plan, story_structure)
     frozen_beats = _template_to_blueprint_beats(core_template)
@@ -682,15 +712,26 @@ def build_story_blueprint(
         if b["event"] not in {"opening_hook", "world_intro", "prince_intro", "city_observation"}
     }
     expected_order = [b["event"] for b in beats]
+    # The distinct-event requirement can never exceed the number of distinct events
+    # the blueprint actually contains. Long-form expansion adds scenes by *reusing*
+    # core events (deepening beats), so a story whose source structure only has N
+    # distinct events can never surface more than N — demanding >N is unsatisfiable
+    # and fails Duration Structure QA for every well-formed script. QA (Check 7)
+    # counts distinct beat['event'] values, so cap on exactly that set.
+    available_distinct_events = len({b.get("event") for b in beats if b.get("event")})
     event_dependency_graph = build_event_dependency_graph(story_plan) if story_plan else None
     density_expectations = (story_plan or {}).get("density_expectations", {})
 
     return {
         "duration_seconds": duration_seconds,
+        # Effective seconds (duration × speed) drives scene count / band checks so a
+        # faster speed produces more scenes to fill the same wall-clock duration.
+        "effective_seconds": effective_seconds,
         "target_scene_count": target_scene_count,
         "scene_duration_target": plan.scene_duration_target,
         "duration_plan": plan.to_dict(),
         "ruleset": ruleset,
+        "key_terms": list(story_structure.key_terms) if story_structure is not None else [],
         "story_plan": story_plan,
         "event_dependency_graph": event_dependency_graph,
         "density_expectations": density_expectations,
@@ -711,7 +752,7 @@ def build_story_blueprint(
             "density_expectations": density_expectations,
             "scene_duration_hard_min": 3.0,
             "scene_duration_hard_max": 9.0,
-            "min_distinct_events": _min_distinct_events(duration_seconds),
+            "min_distinct_events": min(_min_distinct_events(effective_seconds), available_distinct_events),
             "min_distinct_beat_types": 5 if duration_seconds >= 120 else 3,
         },
     }
@@ -768,15 +809,50 @@ def concise_blueprint_for_prompt(story_blueprint: dict[str, Any]) -> str:
         lines.append(f"Density expectation: {story_plan.get('density_expectations')}")
     if dependency_text:
         lines.append(f"Required event dependency chain examples: {dependency_text}")
+    lines.append(
+        "⚑ HIGHEST-PRIORITY STRUCTURE (overrides plot-matching for these two scenes only): "
+        "Scene 1 is a swipe-stopping HOOK — it must NOT begin narrating the story, must hide character "
+        "names, and must provoke '왜?' curiosity within 3 seconds. The FINAL scene is a closing "
+        "REALIZATION — its last card must deliver a clear moral / life lesson / warm lingering "
+        "reflection (교훈·여운), never a flat action or an abrupt stop. Both scenes' visual_tone MUST be "
+        "'emotional'. All scenes BETWEEN them follow the plot beats faithfully and in order."
+    )
     lines.append("Each generated scene MUST match the expanded scene with the same scene number:")
-    for beat in story_blueprint.get("beats", []):
+    blueprint_beats = list(story_blueprint.get("beats", []))
+    total_scenes = len(blueprint_beats)
+    for beat_index, beat in enumerate(blueprint_beats, start=1):
         contract = beat.get("scene_contract", {}) if isinstance(beat, dict) else {}
+        scene_number = beat.get("scene") or beat_index
+        # The blueprint is framed to the model as the single source of truth, so the
+        # HOOK (first scene) and the closing REALIZATION (last scene) must be enforced
+        # HERE — otherwise the beat's story-content fields push the model to simply
+        # start/finish narrating the plot and the separate hook/lesson bullets lose.
+        role_override = ""
+        if beat_index == 1:
+            role_override = (
+                " ⚑ SCENE_ROLE OVERRIDE — THIS IS THE HOOK SCENE, NOT THE STORY START: "
+                "ignore any instinct to begin narrating the plot here. Its ONLY job is to stop the "
+                "swipe in 3 seconds. Do NOT introduce characters chronologically or set the scene "
+                "('옛날 옛적에', '어느 날', '한 소년이 살았습니다' 등 금지). HIDE all character names (use "
+                "'그', '그녀', '한 소년'). Deliver a shocking/emotional/philosophical/sacrificial hook, "
+                "then a twist, then a curiosity question ('왜…?', '…했을까요?'). visual_tone MUST be "
+                "'emotional'. The event/visual_anchor below is only the emotional SUBJECT of the hook — "
+                "render it as a teaser, never as the opening of the plot."
+            )
+        elif beat_index == total_scenes and total_scenes > 1:
+            role_override = (
+                " ⚑ SCENE_ROLE OVERRIDE — THIS IS THE CLOSING REALIZATION SCENE: after faithfully "
+                "landing the story's factual ending, the FINAL card MUST deliver the takeaway — a clear "
+                "moral, life lesson, or warm lingering realization (교훈/여운). Do NOT end on a bare "
+                "physical action ('그는 떠났습니다') or trail off; end on a deep, poetic, complete "
+                "reflection that states what the whole story MEANS. visual_tone MUST be 'emotional'."
+            )
         lines.append(
-            "Scene {scene}: parent_beat_id={parent}; scene_role={role}; act={act}; "
+            ("Scene {scene}: parent_beat_id={parent}; scene_role={role}; act={act}; "
             "event={event}; original_beat_type={beat_type}; emotional_purpose={emotion}; "
             "purpose={purpose}; visual_anchor={anchor}; characters={characters}; objects={objects}; "
             "SCENE_CONTRACT mandatory_visual_elements={contract_visuals}; forbidden_visual_elements={forbidden}; "
-            "asset_state_after={asset_after}; camera_goal={camera}; emotion_goal={emotion_goal}; continuity_constraints={continuity}".format(
+            "asset_state_after={asset_after}; camera_goal={camera}; emotion_goal={emotion_goal}; continuity_constraints={continuity}" + role_override).format(
                 scene=beat.get("scene"),
                 parent=beat.get("parent_beat_id") or beat.get("beat_id"),
                 role=beat.get("scene_role") or beat.get("beat_type"),

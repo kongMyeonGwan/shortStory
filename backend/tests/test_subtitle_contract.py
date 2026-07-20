@@ -234,12 +234,14 @@ class TestSubtitleContract(unittest.TestCase):
         self.assertNotIn("{\\c&H0000D4FF&}사랑", dialogue)
         self.assertIn("{\\q2\\fs114}", dialogue)
 
-    def test_write_ass_file_auto_highlights_one_fallback_keyword(self):
+    def test_write_ass_file_highlights_one_accent_per_card(self):
+        # Reference style (sureVideo): every card gets exactly one yellow accent —
+        # a curated core keyword when present, otherwise the card's key word.
         samples = [
-            ("행복한 왕자는", "왕자"),
-            ("천국에서", "천국"),
-            ("도와줄까요?", "도와줄까요"),
-            ("수", ""),
+            ("사랑을 배웠어요", "사랑"),      # curated keyword wins
+            ("용기를 냈어요", "용기"),        # curated keyword wins
+            ("행복한 왕자는", None),          # no keyword -> auto target (some word)
+            ("천국에서", None),               # no keyword -> auto target
         ]
         for text, expected in samples:
             with tempfile.TemporaryDirectory() as tmpdir:
@@ -252,12 +254,27 @@ class TestSubtitleContract(unittest.TestCase):
                 ass_text = output_path.read_text(encoding="utf-8-sig")
 
             dialogue = self._dialogue_lines(ass_text)[0]
+            # Exactly one accent span on this card.
+            self.assertEqual(dialogue.count("{\\c&H0000D4FF&}"), 1)
             if expected:
                 self.assertIn(f"{{\\c&H0000D4FF&}}{expected}{{\\c&HFFFFFF&}}", dialogue)
-                self.assertEqual(dialogue.count("{\\c&H0000D4FF&}"), 1)
-            else:
-                self.assertNotIn("{\\c&H0000D4FF&}", dialogue)
-            self.assertNotIn("{\\q2\\{\\c&H0000D4FF&}fs114", dialogue)
+
+    def test_write_ass_file_accents_every_card(self):
+        # No per-scene cap: each card carries its own accent.
+        subs = [
+            SubtitleSpec(text="사랑", start_time=0.0, end_time=1.0),
+            SubtitleSpec(text="용기", start_time=1.0, end_time=2.0),
+            SubtitleSpec(text="희생", start_time=2.0, end_time=3.0),
+            SubtitleSpec(text="우정", start_time=3.0, end_time=4.0),
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output_path = Path(tmpdir) / "cap.ass"
+            write_ass_file(subtitles=subs, visual_tone="neutral", output_path=output_path)
+            ass_text = output_path.read_text(encoding="utf-8-sig")
+        highlighted_cards = sum(
+            1 for d in self._dialogue_lines(ass_text) if "{\\c&H0000D4FF&}" in d
+        )
+        self.assertEqual(highlighted_cards, 4)  # all four cards accented
 
     def test_write_ass_file_outputs_one_dialogue_per_subtitle_card(self):
         subtitles = [
@@ -282,7 +299,10 @@ class TestSubtitleContract(unittest.TestCase):
         values = [part.strip() for part in style_line.removeprefix("Style:").split(",")]
         return dict(zip(keys, values))
 
-    def test_ass_uses_outline_shadow_style_without_background_box(self):
+    def test_ass_uses_outline_style_no_opaque_box(self):
+        # The ASS carries white text with a thin OUTLINE only (BorderStyle=1) — no
+        # ASS box. The translucent caption box is drawn separately with ffmpeg
+        # drawbox (libass renders the BorderStyle=3 box opaque regardless of alpha).
         with tempfile.TemporaryDirectory() as tmpdir:
             output_path = Path(tmpdir) / "single_box.ass"
             write_ass_file(
@@ -300,13 +320,26 @@ class TestSubtitleContract(unittest.TestCase):
         fields = self._default_style_fields(ass_text)
 
         self.assertEqual(len(style_lines), 1)
-        self.assertEqual(fields["BorderStyle"], "1")
-        self.assertEqual(fields["Outline"], "7")
-        self.assertEqual(fields["Shadow"], "2")
-        self.assertEqual(fields["BackColour"], "&H00000000")
-        self.assertEqual(fields["OutlineColour"], "&H00000000")
+        self.assertEqual(fields["BorderStyle"], "1")             # outline, not box
+        self.assertEqual(fields["PrimaryColour"], "&H00FFFFFF")  # white text
+        # No leftover inline box-alpha tag (that path was replaced by drawbox).
         for dialogue in dialogue_lines:
+            self.assertNotIn("\\4a", dialogue)
             self.assertNotIn("\\N", dialogue)
+
+    def test_drawbox_filters_are_translucent_and_per_card(self):
+        # The translucent box comes from build_subtitle_box_filters: one drawbox per
+        # card, time-gated, semi-transparent black.
+        from app.utils.ffmpeg_helpers import build_subtitle_box_filters
+        subs = [
+            SubtitleSpec(text="페어 도시로", start_time=0.0, end_time=0.7),
+            SubtitleSpec(text="날아갔습니다", start_time=0.7, end_time=1.4),
+        ]
+        chain = build_subtitle_box_filters(subs, width=1080, height=1920, box_opacity=0.62)
+        self.assertEqual(chain.count("drawbox="), 2)      # one box per card
+        self.assertIn("black@0.62", chain)                 # translucent, not opaque
+        self.assertIn("between(t,0.000,0.700)", chain)     # gated to card 1's time
+        self.assertIn("between(t,0.700,1.400)", chain)     # gated to card 2's time
 
     def test_ass_uses_malgun_gothic_before_batang_ttc_fallback(self):
         with tempfile.TemporaryDirectory() as tmpdir:

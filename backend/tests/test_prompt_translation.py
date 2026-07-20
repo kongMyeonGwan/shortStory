@@ -2,11 +2,34 @@ import unittest
 
 from app.services.prompt_translation import (
     SceneContractState,
+    _normalized_contract_block,
     build_happy_prince_canonical_context,
     resolve_prompt_conflicts,
     scene_contract_from_prompt,
     scene_contract_from_state,
 )
+
+
+class TestNormalizedContractPrinceLeak(unittest.TestCase):
+    """Regression: the Happy-Prince 'statue, not a living human' clause must NOT
+    leak into non-Happy-Prince stories (prince_is_statue unset -> None)."""
+
+    def test_generic_story_has_no_prince_statue_clause(self):
+        block = _normalized_contract_block(SceneContractState(scene_number=1))
+        self.assertNotIn("prince", block)
+        self.assertNotIn("living human", block)
+
+    def test_happy_prince_keeps_statue_clause(self):
+        block = _normalized_contract_block(
+            SceneContractState(scene_number=1, prince_is_statue=True)
+        )
+        self.assertIn("prince_is_statue=true; prince is not a living human", block)
+
+    def test_explicit_false_has_no_clause(self):
+        block = _normalized_contract_block(
+            SceneContractState(scene_number=1, prince_is_statue=False)
+        )
+        self.assertNotIn("living human", block)
 
 
 class TestPromptTranslationConflictResolver(unittest.TestCase):

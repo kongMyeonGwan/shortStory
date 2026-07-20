@@ -38,6 +38,7 @@ class StreamGenerateRequest(BaseModel):
     bypass_validation: bool = Field(default=False, description="Bypass original work validation check")
     story: Optional[str] = Field(default=None, description="Custom manual story script")
     story_profile: Optional[str] = Field(default=None, description="Optional Story Profile ruleset override")
+    manual_verbatim: bool = Field(default=False, description="Use the manual story text verbatim (only split into cards; no AI rewrite/hook/lesson)")
 
 
 class FromJsonRequest(BaseModel):
@@ -92,6 +93,7 @@ async def stream_generation(request: StreamGenerateRequest, req: Request):
         bypass_validation=request.bypass_validation,
         story=request.story,
         story_profile=request.story_profile,
+        manual_verbatim=request.manual_verbatim,
     )
 
     async def event_generator():
@@ -148,6 +150,7 @@ async def start_background_generation(request: StreamGenerateRequest, background
         bypass_validation=request.bypass_validation,
         story=request.story,
         story_profile=request.story_profile,
+        manual_verbatim=request.manual_verbatim,
     )
 
     background_tasks.add_task(

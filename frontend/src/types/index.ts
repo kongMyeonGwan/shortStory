@@ -15,6 +15,7 @@ export interface GenerateRequest {
   bypass_validation?: boolean;
   story?: string;
   story_profile?: string;
+  manual_verbatim?: boolean;
 }
 
 export type JobStep =
@@ -89,4 +90,8 @@ export const DURATION_OPTIONS = [
   { value: 80,  label: '80초' },
   { value: 90,  label: '90초 (1분 30초)' },
   { value: 120, label: '2분' },
+  { value: 180, label: '3분' },
+  { value: 300, label: '5분' },
+  { value: 600, label: '10분' },
+  { value: 900, label: '15분' },
 ];

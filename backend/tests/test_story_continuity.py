@@ -1,3 +1,4 @@
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,11 +11,49 @@ from app.services.story_continuity import (
     build_scene_continuity_prompt_map,
     build_scene_state_ledger,
     build_story_continuity_qa_report,
+    build_story_continuity_qa_report_async,
     build_story_state_ledger_artifact,
     build_story_state_timeline_artifact,
     build_story_state_trace,
+    extract_story_events,
     format_scene_state_line,
 )
+
+
+class _FakeResponse:
+    def __init__(self, text: str):
+        self.text = text
+
+
+class _FakeJudgeClient:
+    """Mock AIClient whose LLM judge reports exactly the given issues.
+
+    ``issues`` is a list of {"scene": int, "reason": str} — the Option-A contract
+    where the LLM is the primary detector and returns the real contradictions it
+    found. Pass [] for a clean story.
+    """
+
+    def __init__(self, issues=None):
+        self._issues = list(issues or [])
+        self.calls = 0
+        self.last_messages = None
+
+    async def chat(self, *, role, messages, **kwargs):
+        self.calls += 1
+        self.last_messages = messages
+        import json
+        return _FakeResponse(json.dumps({"issues": self._issues}))
+
+
+class _RaisingClient:
+    """Mock AIClient whose judge call always raises (LLM unavailable)."""
+
+    def __init__(self):
+        self.calls = 0
+
+    async def chat(self, *, role, messages, **kwargs):
+        self.calls += 1
+        raise RuntimeError("simulated LLM outage")
 
 
 class TestStoryContinuity(unittest.TestCase):
@@ -255,6 +294,90 @@ class TestStoryContinuity(unittest.TestCase):
         self.assertEqual(report["status"], "FAIL")
         self.assertIn("Removed object reappeared: apples", {issue["reason"] for issue in report["issues"]})
 
+    def _snow_white_script(self):
+        # Snow White: the witch offers the apple in one scene, the princess eats
+        # it in a later scene. The heuristic flags the second mention as a
+        # "reappeared removed object" — a false positive the LLM judge must clear.
+        return Script(
+            title="백설공주",
+            character_sheet="A princess and a dwarf",
+            scenes=[
+                ScriptScene(scene_number=1, narration="마녀는 붉은 사과를 공주에게 건넸습니다", image_prompt="witch offering apple [VISUAL_STATE: forest clearing]"),
+                ScriptScene(scene_number=2, narration="공주는 붉은 사과를 먹고 깊은 잠에 빠졌어요", image_prompt="princess lying on the forest floor, a half-eaten red apple beside her [VISUAL_STATE: forest clearing, serene atmosphere]"),
+            ],
+        )
+
+    def test_heuristic_flags_apple_reappearance_as_candidate(self):
+        # The raw heuristic report (no LLM) still flags the apple — that is the
+        # candidate the judge is meant to review.
+        script = self._snow_white_script()
+        report = build_story_continuity_qa_report(script, build_story_state_trace(script, topic="백설공주"))
+        self.assertEqual(report["status"], "FAIL")
+
+    def test_judge_dismisses_false_positive_apple(self):
+        # Option A: the LLM is the primary detector. It reads the whole story,
+        # recognizes the eaten apple as natural recurrence, and reports NO issues —
+        # so the heuristic false positive is overridden and the job passes.
+        script = self._snow_white_script()
+        trace = build_story_state_trace(script, topic="백설공주")
+        client = _FakeJudgeClient(issues=[])  # LLM: story is continuous
+        report = asyncio.run(build_story_continuity_qa_report_async(script, trace, client))
+        self.assertEqual(report["status"], "PASS", report["issues"])
+        self.assertTrue(report["judge"]["judged"])
+        self.assertEqual(report["judge"]["source"], "llm")
+        self.assertEqual(client.calls, 1)  # judged in a single LLM call
+
+    def test_judge_confirms_genuine_contradiction(self):
+        # The LLM reports a real contradiction → the job fails. We never ship a
+        # story that is actually broken.
+        script = self._snow_white_script()
+        trace = build_story_state_trace(script, topic="백설공주")
+        client = _FakeJudgeClient(issues=[{"scene": 2, "reason": "apple magically restored"}])
+        report = asyncio.run(build_story_continuity_qa_report_async(script, trace, client))
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["issues"][0]["rule_id"], "llm_continuity_contradiction")
+        self.assertEqual(report["issues"][0]["scene_number"], 2)
+
+    def test_judge_catches_break_heuristic_missed(self):
+        # The core Option-A win: a genuine contradiction the KEYWORD heuristic
+        # cannot see (a false negative) is still caught, because the LLM scans the
+        # full story rather than only reviewing heuristic candidates.
+        script = self._script([
+            ScriptScene(scene_number=1, narration="왕자는 평범한 하루를 보냈습니다", image_prompt="ordinary day [VISUAL_STATE: calm town]"),
+            ScriptScene(scene_number=2, narration="왕자는 여전히 평온했습니다", image_prompt="calm [VISUAL_STATE: calm town]"),
+        ])
+        trace = build_story_state_trace(script, topic="행복한 왕자")
+        # Heuristic finds nothing here, but the LLM reports a contradiction.
+        self.assertEqual(build_story_continuity_qa_report(script, trace)["status"], "PASS")
+        client = _FakeJudgeClient(issues=[{"scene": 2, "reason": "state contradicts scene 1"}])
+        report = asyncio.run(build_story_continuity_qa_report_async(script, trace, client))
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(client.calls, 1)  # LLM always consulted, even with no candidates
+
+    def test_judge_fails_open_when_llm_unavailable(self):
+        # If the judge LLM raises, the report must fall back to the heuristic
+        # verdict rather than crash — LLM downtime must never crash a job, and a
+        # break the heuristic DID catch must still surface (fail-open, not blind).
+        script = self._snow_white_script()
+        trace = build_story_state_trace(script, topic="백설공주")
+        client = _RaisingClient()
+        report = asyncio.run(build_story_continuity_qa_report_async(script, trace, client))
+        self.assertEqual(report["status"], "FAIL")  # heuristic candidate kept (fail-open)
+        self.assertFalse(report["judge"]["judged"])
+        self.assertEqual(report["judge"]["reason"], "judge_error")
+        self.assertEqual(report["judge"]["source"], "heuristic_fallback")
+
+    def test_clean_story_passes(self):
+        # A continuous story: the LLM reports no issues and the job passes.
+        script = self._script([
+            ScriptScene(scene_number=1, narration="왕자는 루비를 제비에게 주었습니다", image_prompt="ruby removed [VISUAL_STATE: ruby removed]"),
+        ])
+        trace = build_story_state_trace(script, topic="행복한 왕자")
+        client = _FakeJudgeClient(issues=[])
+        report = asyncio.run(build_story_continuity_qa_report_async(script, trace, client))
+        self.assertEqual(report["status"], "PASS")
+        self.assertTrue(report["judge"]["judged"])
+
     def test_prompt_map_has_scene_entries(self):
         script = self._script([
             ScriptScene(scene_number=1, narration="왕자는 루비를 제비에게 주었습니다", image_prompt="ruby removed [VISUAL_STATE: ruby removed]"),
@@ -366,7 +489,13 @@ class TestStoryContinuity(unittest.TestCase):
         ])
         with tempfile.TemporaryDirectory() as tmp:
             job_dir = Path(tmp)
-            trace, report, prompts, ledger = _write_story_continuity_artifacts(script, "행복한 왕자", job_dir)
+            # Inject a mock judge (no real LLM call) so the test is deterministic.
+            trace, report, prompts, ledger = asyncio.run(
+                _write_story_continuity_artifacts(
+                    script, "행복한 왕자", job_dir,
+                    continuity_ai_client=_FakeJudgeClient(issues=[]),
+                )
+            )
 
             self.assertEqual(report["status"], "PASS")
             self.assertTrue((job_dir / "story_state_trace.json").exists())
@@ -595,6 +724,76 @@ class TestStoryContinuity(unittest.TestCase):
 
         self.assertIn("Theme state", prompt)
         self.assertIn("sacrifice, charity, and compassion", prompt)
+
+
+class TestGenericBlueprintEvents(unittest.TestCase):
+    """F1: generic stories carry blueprint beat events into the trace's scene events."""
+
+    @staticmethod
+    def _blueprint(events_by_scene):
+        # Minimal blueprint shape consumed by _scene_context_map: beats with scene + event.
+        return {
+            "ruleset": "generic",
+            "beats": [
+                {"scene": scene, "event": event, "beat_type": "event", "scene_role": "event"}
+                for scene, event in events_by_scene
+            ],
+        }
+
+    @staticmethod
+    def _script(scene_numbers):
+        return Script(
+            title="generic story",
+            character_sheet="",
+            scenes=[ScriptScene(scene_number=n, narration="중립적인 서술", image_prompt="a scene") for n in scene_numbers],
+        )
+
+    def test_A_generic_single_event_flows_into_trace(self):
+        blueprint = self._blueprint([(1, "hero_makes_a_choice")])
+        trace = build_story_state_trace(self._script([1]), topic="아무거나", story_blueprint=blueprint)
+        events = [e.get("type") for e in trace["scene_states"][0]["events"]]
+        self.assertIn("hero_makes_a_choice", events)
+
+    def test_B_future_list_events_preserve_order(self):
+        # Current schema is a single string; this guards forward-compat for list events.
+        context = {"event": ["first_beat", "second_beat", "third_beat"]}
+        events = [e["type"] for e in extract_story_events(
+            ScriptScene(scene_number=2, narration="x", image_prompt="y"), "generic", {}, context)]
+        self.assertEqual(events[:3], ["first_beat", "second_beat", "third_beat"])
+
+    def test_C_scene_without_event_stays_empty(self):
+        blueprint = self._blueprint([(1, "")])  # empty event => no scene event
+        trace = build_story_state_trace(self._script([1]), topic="아무거나", story_blueprint=blueprint)
+        self.assertEqual(trace["scene_states"][0]["events"], [])
+
+    def test_D_events_are_scene_isolated(self):
+        blueprint = self._blueprint([(1, "beat_one"), (2, "beat_two"), (3, "beat_three"), (4, "beat_four")])
+        trace = build_story_state_trace(self._script([1, 2, 3, 4]), topic="아무거나", story_blueprint=blueprint)
+        by_scene = {ss["scene_number"]: [e.get("type") for e in ss["events"]] for ss in trace["scene_states"]}
+        # scene 3's event must not leak into neighbours
+        self.assertIn("beat_three", by_scene[3])
+        self.assertNotIn("beat_three", by_scene[2])
+        self.assertNotIn("beat_three", by_scene[4])
+
+    def test_dedup_blueprint_and_object_events(self):
+        # A blueprint event and an object-detection event of the same type collapse to one.
+        context = {"event": ["object_transfer", "object_transfer"]}
+        events = [e["type"] for e in extract_story_events(
+            ScriptScene(scene_number=1, narration="x", image_prompt="y"), "generic", {}, context)]
+        self.assertEqual(events.count("object_transfer"), 1)
+
+    def test_happy_prince_ruleset_unaffected(self):
+        # E (regression): happy_prince path does not go through the generic merge.
+        script = Script(
+            title="행복한 왕자",
+            character_sheet="",
+            scenes=[ScriptScene(scene_number=1, narration="왕자는 루비를 제비에게 주었습니다",
+                                image_prompt="ruby removed [VISUAL_STATE: ruby removed]")],
+        )
+        trace = build_story_state_trace(script, topic="행복한 왕자")
+        self.assertEqual(trace["ruleset"], HAPPY_PRINCE_RULESET)
+        # ruby removal still tracked exactly as before
+        self.assertFalse(trace["final_state"]["prince"]["ruby"])
 
 
 if __name__ == "__main__":

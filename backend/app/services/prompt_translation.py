@@ -238,7 +238,12 @@ def _normalized_contract_block(contract: SceneContractState) -> str:
         parts.append("swallow_alive=false; no living/flying swallow in this earthly scene")
     elif contract.swallow_alive is True:
         parts.append("swallow_alive=true; swallow is living non-metallic bird")
-    if contract.prince_is_statue is not False:
+    # Only emit the Happy-Prince "statue, not a living human" clause when the state
+    # EXPLICITLY says so (is True). Previously this used `is not False`, so it also
+    # fired for None — i.e. every non-Happy-Prince story (a rabbit, an ant, …) got
+    # "prince is not a living human" injected, which contradicts the scene and can
+    # trip the image safety filter. None (unset) now means "not applicable".
+    if contract.prince_is_statue is True:
         parts.append("prince_is_statue=true; prince is not a living human")
     return " ".join(parts) + "."
 

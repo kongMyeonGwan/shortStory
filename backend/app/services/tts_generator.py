@@ -131,6 +131,13 @@ async def generate_scene_audio(
         _generate_silence(output_path, duration=2.0)
         return output_path
 
+    # Zero-cost test mode: emit length-proportional silence instead of calling the
+    # paid TTS API. Duration tracks text length so subtitle/scene timing stays sane.
+    if settings.use_mock_apis:
+        _generate_silence(output_path, duration=_mock_tts_duration(clean_narration, language))
+        logger.info(f"[MOCK] scene {scene_number} silent narration → {output_path}")
+        return output_path
+
     voice = voice_id if (voice_id and voice_id != "auto" and voice_id != "default") else get_voice_for_language(language)
 
     logger.info(f"Generating TTS for scene {scene_number} (voice={voice[:8]}...): '{clean_narration[:50]}...'")
@@ -190,6 +197,13 @@ async def generate_scene_audio_with_timestamps(
     if not clean_narration:
         logger.warning(f"Scene {scene_number} has empty clean narration — generating silence")
         _generate_silence(output_path, duration=2.0)
+        return output_path, None
+
+    # Zero-cost test mode: length-proportional silence, no alignment (callers already
+    # handle alignment_data=None by estimating timings from duration).
+    if settings.use_mock_apis:
+        _generate_silence(output_path, duration=_mock_tts_duration(clean_narration, language))
+        logger.info(f"[MOCK] scene {scene_number} silent narration (no timestamps) → {output_path}")
         return output_path, None
 
     voice = voice_id if (voice_id and voice_id != "auto" and voice_id != "default") else get_voice_for_language(language)
@@ -270,6 +284,29 @@ async def generate_scene_audio_with_timestamps(
             _generate_silence(output_path, duration=3.0)
 
     return output_path, alignment_data
+
+
+def _mock_tts_duration(text: str, language: str = "ko") -> float:
+    """Estimate a natural narration duration from text length (USE_MOCK_APIS only).
+
+    Uses the SAME natural speaking rates the script generator targets so a mocked
+    run's total length tracks a real run's: ElevenLabs is ~5.6 Korean chars/sec and
+    ~2.2 English words/sec (see script_generator). No artificial per-scene cap — the
+    real API has none, so capping here would distort the whole-video duration (which
+    is exactly what made an early mock run land at 89s instead of ~60s). A small
+    floor avoids zero-length silence for empty/near-empty cards. voice_speed_factor
+    is applied LATER by the pipeline (change_audio_speed), so we return the raw,
+    unsped narration duration here — do not pre-divide by speed.
+    """
+    clean = (text or "").strip()
+    if not clean:
+        return 1.0
+    if str(language).lower().startswith("en"):
+        words = max(1, len(clean.split()))
+        seconds = words / 2.2
+    else:
+        seconds = len(clean) / 5.6
+    return max(1.0, seconds)
 
 
 def _generate_silence(output_path: Path, duration: float = 2.0) -> None:

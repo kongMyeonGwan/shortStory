@@ -6,3 +6,6 @@ outputs/
 venv/
 client_secret.json
 token.json
+*.mp4
+*.log
+*log.txt

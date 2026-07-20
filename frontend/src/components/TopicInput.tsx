@@ -30,6 +30,9 @@ export default function TopicInput({ onSubmit, disabled }: Props) {
   const [voiceSpeedFactor, setVoiceSpeedFactor] = useState(1.2);
   const [genMode, setGenMode] = useState<'auto' | 'manual'>('auto');
   const [story, setStory] = useState('');
+  // manual sub-mode: 'verbatim' = use my text as-is (only split into cards),
+  // 'reconstruct' = let AI rewrite/hook/expand (previous behavior).
+  const [manualMode, setManualMode] = useState<'verbatim' | 'reconstruct'>('verbatim');
 
   const [voices, setVoices] = useState<VoiceOption[]>([]);
   const [styleOptions, setStyleOptions] = useState<StyleOption[]>([]);
@@ -92,6 +95,7 @@ export default function TopicInput({ onSubmit, disabled }: Props) {
       visual_style: visualStyle,
       voice_speed_factor: voiceSpeedFactor,
       story: genMode === 'manual' ? story.trim() : undefined,
+      manual_verbatim: genMode === 'manual' && manualMode === 'verbatim',
     };
     if (voiceId) req.voice_id = voiceId;
     onSubmit(req);
@@ -187,11 +191,50 @@ export default function TopicInput({ onSubmit, disabled }: Props) {
                 className="input-field min-h-[140px] resize-y py-3 px-4 text-xs leading-relaxed"
                 value={story}
                 onChange={e => setStory(e.target.value)}
-                placeholder="영상의 전체 스토리를 직접 작성해 주세요. 줄바꿈이나 빈 줄을 활용해 문단을 나누면 AI가 각 문단을 하나의 장면 카드로 재구성합니다.&#13;&#13;예:&#13;아무도 제제를 이해하지 못했습니다. 가난했고 늘 말썽꾸러기 취급을 받았죠.&#13;&#13;다섯 살 제제에게는 비밀 친구가 있었습니다. 바로 작은 라임오렌지나무였습니다."
+                placeholder="영상의 전체 스토리를 직접 작성해 주세요. 줄바꿈이나 빈 줄을 활용해 문단을 나누면 각 문단을 장면 카드로 나눕니다.&#13;&#13;예:&#13;아무도 제제를 이해하지 못했습니다. 가난했고 늘 말썽꾸러기 취급을 받았죠.&#13;&#13;다섯 살 제제에게는 비밀 친구가 있었습니다. 바로 작은 라임오렌지나무였습니다."
                 disabled={disabled}
-                maxLength={3000}
+                maxLength={8000}
                 required
               />
+
+              {/* Manual sub-mode: verbatim vs AI reconstruct */}
+              <div className="mt-3">
+                <span className="block text-[0.72rem] font-semibold text-[var(--color-txt-secondary)] uppercase tracking-wider mb-2">
+                  스토리 처리 방식
+                </span>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setManualMode('verbatim')}
+                    disabled={disabled}
+                    className={`rounded-lg border px-3 py-2 text-left transition ${
+                      manualMode === 'verbatim'
+                        ? 'border-[var(--color-accent)] bg-[var(--color-accent)]/10'
+                        : 'border-[var(--color-border)] hover:border-[var(--color-accent)]/50'
+                    }`}
+                  >
+                    <span className="block text-xs font-semibold">내 스토리 그대로</span>
+                    <span className="block text-[0.68rem] text-[var(--color-txt-secondary)] mt-0.5">
+                      문장을 바꾸지 않고 장면만 나눔
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setManualMode('reconstruct')}
+                    disabled={disabled}
+                    className={`rounded-lg border px-3 py-2 text-left transition ${
+                      manualMode === 'reconstruct'
+                        ? 'border-[var(--color-accent)] bg-[var(--color-accent)]/10'
+                        : 'border-[var(--color-border)] hover:border-[var(--color-accent)]/50'
+                    }`}
+                  >
+                    <span className="block text-xs font-semibold">AI가 재구성</span>
+                    <span className="block text-[0.68rem] text-[var(--color-txt-secondary)] mt-0.5">
+                      훅·교훈 추가, 숏폼용 각색
+                    </span>
+                  </button>
+                </div>
+              </div>
             </div>
           )}
 

@@ -248,5 +248,39 @@ VISUAL_STYLES: Dict[str, StyleInfo] = {
         "prefix": "A cinematic historical drama style inspired by \"The Chosen\". Features warm natural sunlight, sandy desert dust, realistic linen robes, authentic ancient Middle Eastern environments, and a deeply personal, solemn atmosphere.",
         "suffix": "Ultra high quality, warm sunlight, 9:16 vertical format, cinematic historical drama still, realistic, film grain. IMPORTANT style restriction: This MUST be a realistic cinematic scene. Do NOT make it a cartoon, do NOT use 3D rendering, do NOT make it a painting.",
         "is_animation": False
+    },
+
+    # ── [공포] ──
+    "korean_dark_webtoon": {
+        "id": "korean_dark_webtoon",
+        "name_ko": "한국형 다크 웹툰풍 (학교괴담 강추) - 표정/반전 연출 최적 (🔥숏폼 매우 적합)",
+        "category_ko": "공포",
+        "prefix": "A Korean dark horror webtoon illustration style. Features sharp inked linework, heavy black shadows, desaturated cold color palette, tense dramatic facial close-ups, and a creeping unsettling atmosphere typical of Korean horror webtoons (한국 공포 웹툰).",
+        "suffix": "Ultra high quality, high-contrast eerie lighting, deep shadows, 9:16 vertical format, Korean horror webtoon illustration, digital ink art, ominous mood. IMPORTANT style restriction: This MUST be a Korean dark horror webtoon style illustration. Do NOT use 3D rendering, do NOT make it a realistic photo, do NOT make it cute or lighthearted.",
+        "is_animation": True
+    },
+    "realistic_horror_film": {
+        "id": "realistic_horror_film",
+        "name_ko": "반실사 공포영화풍 - 몰입감/현실감 최강 (😱공포감 매우 높음)",
+        "category_ko": "공포",
+        "prefix": "A semi-realistic horror film cinematic look. Features realistic dimly-lit environments, deep unsettling shadows, cold desaturated grading, subtle film grain, and a frightening tense atmosphere like a modern horror movie still.",
+        "suffix": "Ultra high quality, low-key horror lighting, deep shadows, 9:16 vertical format, cinematic horror film still, realistic, film grain, terrifying mood. IMPORTANT style restriction: This MUST be a semi-realistic cinematic horror scene. Do NOT make it a cartoon, do NOT make it cute, do NOT use bright cheerful lighting.",
+        "is_animation": False
+    },
+    "japanese_horror_anime": {
+        "id": "japanese_horror_anime",
+        "name_ko": "일본 공포 애니메이션풍 - 기괴한 분위기 강함 (👁️공포감 높음)",
+        "category_ko": "공포",
+        "prefix": "A Japanese horror anime illustration style. Features sharp cell-shaded linework, eerie distorted expressions, sickly muted colors, unsettling negative space, and the grotesque uncanny atmosphere of Junji Ito style horror manga/anime.",
+        "suffix": "Ultra high quality, eerie unsettling lighting, harsh shadows, 9:16 vertical format, Japanese horror anime illustration, cell-shaded, grotesque mood. IMPORTANT style restriction: This MUST be a Japanese horror anime style illustration. Do NOT use 3D rendering, do NOT make it a realistic photo, do NOT make it cute or cheerful.",
+        "is_animation": True
+    },
+    "retro_manhwa_horror": {
+        "id": "retro_manhwa_horror",
+        "name_ko": "레트로 만화풍 - 1980~2000년대 추억 표현에 좋음 (🕰️공포감 중간)",
+        "category_ko": "공포",
+        "prefix": "A retro 1980s-2000s Korean manhwa illustration style. Features nostalgic old-school comic linework, faded halftone dot shading, aged print colors, and a vintage schoolyard nostalgia atmosphere with a subtle uneasy undertone.",
+        "suffix": "Ultra high quality, nostalgic moody lighting, 9:16 vertical format, retro Korean manhwa illustration, halftone print texture, vintage comic art. IMPORTANT style restriction: This MUST be a retro manhwa style illustration. Do NOT use 3D rendering, do NOT make it a realistic photo.",
+        "is_animation": True
     }
 }

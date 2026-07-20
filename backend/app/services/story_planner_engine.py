@@ -40,7 +40,15 @@ def _density_expectations(duration_seconds: int) -> dict[str, Any]:
         return {"min_information_units": 12, "max_information_units": 24, "max_units_per_scene": 2.0}
     if duration_seconds <= 200:
         return {"min_information_units": 15, "max_information_units": 32, "max_units_per_scene": 2.0}
-    return {"min_information_units": 18, "max_information_units": 42, "max_units_per_scene": 2.0}
+    if duration_seconds <= 300:
+        return {"min_information_units": 18, "max_information_units": 42, "max_units_per_scene": 2.0}
+    # Long-form (> 300s / 5 min): scale information units with duration so a
+    # 10-15 min story is expected to carry proportionally more plot content.
+    return {
+        "min_information_units": int(round(duration_seconds / 18.0)),
+        "max_information_units": int(round(duration_seconds / 7.0)),
+        "max_units_per_scene": 2.0,
+    }
 
 
 def _event(

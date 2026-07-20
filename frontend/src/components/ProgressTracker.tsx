@@ -149,18 +149,7 @@ export default function ProgressTracker({ state }: Props) {
                       🎙️ 나레이션 (자막 연동)
                     </span>
                     <p className="text-sm font-medium leading-relaxed text-[var(--color-txt)] whitespace-pre-wrap">
-                      {scene.narration ? (
-                        scene.narration.split(/\*\*([^*\n]+)\*\*/g).map((part, index) => {
-                          if (index % 2 === 1) {
-                            return (
-                              <strong key={index} className="text-[var(--color-accent-light)] font-bold">
-                                {part}
-                              </strong>
-                            );
-                          }
-                          return part;
-                        })
-                      ) : null}
+                      {scene.narration ? scene.narration.replace(/\*\*|__|`/g, "") : null}
                     </p>
                   </div>
 

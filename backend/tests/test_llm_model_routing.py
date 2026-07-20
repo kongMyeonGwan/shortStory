@@ -57,7 +57,7 @@ class TestLLMModelRouting(unittest.IsolatedAsyncioTestCase):
             script = await generate_script(
                 topic="routing smoke",
                 language="en",
-                duration_seconds=30,
+                duration_seconds=10,  # low length gate; test asserts model routing
                 max_retries=0,
                 voice_speed_factor=1.0,
             )

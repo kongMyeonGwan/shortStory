@@ -529,16 +529,22 @@ def _auto_highlight_target(text: str) -> str:
     return ""
 
 
-def _highlight_one_core_keyword(text: str) -> str:
-    """Highlight exactly one core keyword per ASS dialogue when possible."""
+def _highlight_one_core_keyword(text: str) -> tuple[str, bool]:
+    """Highlight exactly one word/phrase per card, yellow.
+
+    Returns (rendered_text, did_highlight). Reference style (sureVideo) puts one
+    yellow accent on almost every card: a curated core keyword when present,
+    otherwise the card's key word (the last meaningful token). This is deliberately
+    frequent — one accent per card — not rare.
+    """
     for keyword in HIGHLIGHT_KEYWORDS:
         idx = text.find(keyword)
         if idx >= 0 and _keyword_match_allowed(text, keyword, idx):
-            return _apply_ass_highlight(text, keyword)
+            return _apply_ass_highlight(text, keyword), True
     target = _auto_highlight_target(text)
     if target:
-        return _apply_ass_highlight(text, target)
-    return text
+        return _apply_ass_highlight(text, target), True
+    return text, False
 
 
 def _highlight_text(text: str, color_bgr: str) -> str:
@@ -669,13 +675,22 @@ def write_ass_file(
     output_path: Path,
     width: int = 1080,
     height: int = 1920,
-    subtitle_y_ratio: float = 0.69,
+    subtitle_y_ratio: float | None = None,
     safe_width_ratio: float = 0.78,
     margin_l: int = 100,
     margin_r: int = 100,
 ) -> Path:
     """Write subtitle specifications to an ASS file with visual styling."""
     font_name = _get_font_name()
+    # Caption vertical position: an explicit arg wins; otherwise use config, then a
+    # sensible default. This lets callers (and tests) pin a ratio while production
+    # picks it up from settings.subtitle_y_ratio.
+    if subtitle_y_ratio is None:
+        try:
+            from app.config import settings as _settings
+            subtitle_y_ratio = float(getattr(_settings, "subtitle_y_ratio", 0.69))
+        except Exception:
+            subtitle_y_ratio = 0.69
     margin_v = calculate_subtitle_margin_v(height=height, subtitle_y_ratio=subtitle_y_ratio)
     safe_width = calculate_subtitle_safe_width(
         video_width=width,
@@ -701,12 +716,21 @@ def write_ass_file(
         "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        f"Style: Default,{font_name},114,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,1,7,2,2,{margin_l},{margin_r},{margin_v},1",
+        # White text with a thin black outline (BorderStyle=1) — NO ASS box. The
+        # translucent caption box is drawn separately with ffmpeg drawbox, because
+        # libass renders the BorderStyle=3 box fully opaque regardless of its alpha.
+        # Outline=3 + a small shadow keep the glyphs readable over the box.
+        f"Style: Default,{font_name},114,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,1,3,1,2,{margin_l},{margin_r},{margin_v},1",
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
     ]
  
+    # (The translucent box is drawn by ffmpeg drawbox in build_scene_video_cmd, not
+    # here — libass renders the ASS box opaque regardless of alpha.)
+
+    # Reference style highlights one accent on (almost) every card, so there is no
+    # per-scene budget — each card gets its own single yellow accent.
     for sub in subtitles:
         logger.info(
             "[KOREAN_TRACE] write_ass_file SubtitleSpec.text repr=%r ascii=%s start=%.3f end=%.3f path=%s",
@@ -718,9 +742,10 @@ def write_ass_file(
         )
         start_str = _format_ass_time(sub.start_time)
         end_str = _format_ass_time(sub.end_time)
-        
+
         render_plan = build_subtitle_render_plan(sub.text, safe_width=safe_width)
-        highlighted = _highlight_one_core_keyword(render_plan["wrapped"])
+        highlighted, _did = _highlight_one_core_keyword(render_plan["wrapped"])
+        # libass ignores the Style BackColour alpha for BorderStyle=3, so make the
         text_formatted = f'{render_plan["ass_prefix"]}{highlighted}'
         # Strip any remaining markdown markers (**, *, __, _, `) to prevent exposure.
         for marker in MARKDOWN_SUBTITLE_MARKERS:
@@ -772,30 +797,30 @@ def get_camera_movement_filter(
         x = "iw/2-(iw/zoom/2)"
         y = "ih/2-(ih/zoom/2)"
     elif movement_idx == 1:
-        # 2. Slow Push In (max scale 1.15)
-        zoom = "min(zoom+0.0008,1.15)"
+        # 2. Slow Push In — halved rate for a gentler, sureVideo-like drift.
+        zoom = "min(zoom+0.0004,1.12)"
         x = "iw/2-(iw/zoom/2)"
         y = "ih/2-(ih/zoom/2)"
     elif movement_idx == 2:
-        # 3. Slow Pull Out (max scale 1.15)
-        zoom = "if(eq(on,1),1.15,max(zoom-0.0008,1.0))"
+        # 3. Slow Pull Out — halved rate.
+        zoom = "if(eq(on,1),1.12,max(zoom-0.0004,1.0))"
         x = "iw/2-(iw/zoom/2)"
         y = "ih/2-(ih/zoom/2)"
     elif movement_idx == 3:
-        # 4. Left to Right Pan (zoom scale 1.15)
-        zoom = "1.15"
-        x = f"(on/{total_frames})*(iw-(iw/zoom))"
+        # 4. Left to Right Pan — traverse only half the frame so the motion is slow.
+        zoom = "1.12"
+        x = f"0.5*(on/{total_frames})*(iw-(iw/zoom))"
         y = "ih/2-(ih/zoom/2)"
     elif movement_idx == 4:
-        # 5. Right to Left Pan (zoom scale 1.15)
-        zoom = "1.15"
-        x = f"(1-(on/{total_frames}))*(iw-(iw/zoom))"
+        # 5. Right to Left Pan — half traversal.
+        zoom = "1.12"
+        x = f"(0.5-0.5*(on/{total_frames}))*(iw-(iw/zoom))"
         y = "ih/2-(ih/zoom/2)"
     elif movement_idx == 5:
-        # 6. Slight Drift (diagonal, max scale 1.12)
-        zoom = "min(zoom+0.0006,1.12)"
-        x = f"(on/{total_frames})*(iw-(iw/zoom))"
-        y = f"(on/{total_frames})*(ih-(ih/zoom))"
+        # 6. Slight Drift (diagonal) — halved rate and traversal.
+        zoom = "min(zoom+0.0003,1.10)"
+        x = f"0.5*(on/{total_frames})*(iw-(iw/zoom))"
+        y = f"0.5*(on/{total_frames})*(ih-(ih/zoom))"
     else:
         # 7. Cinematic Hold (organic handheld stabilization effect, zoom scale 1.08)
         zoom = "1.08"
@@ -836,6 +861,59 @@ def get_video_duration(video_path: Path) -> float:
 # Scene video builder
 # ═══════════════════════════════════════════════════════════════
 
+def build_subtitle_box_filters(
+    subtitles: list["SubtitleSpec"],
+    width: int,
+    height: int,
+    font_size: int = SUBTITLE_SINGLE_LINE_FONT_SIZE,
+    y_ratio: float = 0.55,
+    box_opacity: float = 0.62,
+) -> str:
+    """Return chained ``drawbox`` filters for a translucent caption bar per card.
+
+    libass ignores the ASS box (BorderStyle=3) alpha entirely, so the translucent
+    box is drawn with ffmpeg ``drawbox`` instead — one box per subtitle card, sized
+    to the card's text, centred horizontally, at the caption's vertical position,
+    and shown only during that card's time window. Returns "" if there are no cards.
+    """
+    if not subtitles:
+        return ""
+    # Approximate metrics for the caption font at this size, measured from real
+    # Malgun Gothic renders (a CJK glyph is ~0.86 em wide here, not a full em) so
+    # the box hugs the text like the reference instead of spanning the frame.
+    char_w = font_size * 0.86
+    space_w = font_size * 0.30
+    pad_x = int(font_size * 0.30)
+    box_h = int(font_size * 1.45)
+    # Vertical: match the box centre to the GLYPH centre, not to y_ratio directly.
+    # ASS Alignment=2 places the text's bottom at margin_v = height*(1-y_ratio) from
+    # the bottom edge, i.e. glyph bottom at screen-y = height - margin_v = height*y_ratio;
+    # the glyph centre is ~font_size/2 above that. Centre the box there so text sits
+    # in the middle of the box (previously the box hung below the text).
+    glyph_center_y = int(height * y_ratio) - int(font_size * 0.5)
+    box_y = glyph_center_y - box_h // 2
+
+    filters = []
+    for sub in subtitles:
+        text = sanitize_subtitle_card_text(sub.text).replace("**", "")
+        # Visible width: CJK/others count as one glyph-width, spaces are narrower.
+        n_space = text.count(" ")
+        n_glyph = len(text) - n_space
+        text_w = n_glyph * char_w + n_space * space_w
+        box_w = int(text_w + pad_x * 2)
+        if box_w <= 0:
+            continue
+        box_w = min(box_w, width)          # never wider than the frame
+        box_x = (width - box_w) // 2
+        # Show the box only while this card is on screen.
+        enable = f"between(t,{sub.start_time:.3f},{sub.end_time:.3f})"
+        filters.append(
+            f"drawbox=x={box_x}:y={box_y}:w={box_w}:h={box_h}:"
+            f"color=black@{box_opacity:.2f}:t=fill:enable='{enable}'"
+        )
+    return ",".join(filters)
+
+
 def build_scene_video_cmd(
     spec: SceneSpec,
     output_path: Path,
@@ -869,6 +947,20 @@ def build_scene_video_cmd(
     # 3. Format and escape ASS subtitles filter path for FFmpeg
     escaped_sub_path = format_subtitles_path(ass_path)
 
+    # 3b. Translucent caption boxes via drawbox (libass ignores the ASS box alpha).
+    # Read the configured position/opacity so it matches the ASS caption placement.
+    try:
+        from app.config import settings as _settings
+        _y_ratio = float(getattr(_settings, "subtitle_y_ratio", 0.55))
+        _alpha_hex = str(getattr(_settings, "subtitle_box_alpha", "&H60")).replace("&H", "").replace("&", "")
+        _box_opacity = round(1.0 - (int(_alpha_hex, 16) / 255.0), 2)  # ASS alpha -> opacity
+    except Exception:
+        _y_ratio, _box_opacity = 0.55, 0.62
+    box_filters = build_subtitle_box_filters(
+        subtitles, width=width, height=height, y_ratio=_y_ratio, box_opacity=_box_opacity,
+    )
+    box_chain = (box_filters + ",") if box_filters else ""
+
     # 4. Construct filter chain (Pre-scaling to 3240x5760 to avoid jitter, zooming, then burning subtitles)
     apply_rain = False
     if spec.scene_number == 1:
@@ -883,13 +975,13 @@ def build_scene_video_cmd(
     if apply_rain:
         logger.info(f"Applying procedural falling rain animation to scene {spec.scene_number}")
         filter_complex = (
-            f"[0:v]scale=3240:5760,{zoompan},format=yuv420p[zoomed]; "
+            f"[0:v]scale=3240:5760:flags=lanczos,{zoompan},format=yuv420p[zoomed]; "
             f"color=c=black:s={width}x{height}:d={duration:.2f}[bg]; "
             f"[bg]noise=all_strength=80:all_flags=u,scroll=vertical=0.15,scale={width}:40,scale={width}:{height},format=yuv420p[rain]; "
-            f"[zoomed][rain]blend=all_mode=screen:all_opacity=0.25,subtitles='{escaped_sub_path}'[outv]"
+            f"[zoomed][rain]blend=all_mode=screen:all_opacity=0.25,{box_chain}subtitles='{escaped_sub_path}'[outv]"
         )
     else:
-        filter_complex = f"[0:v]scale=3240:5760,{zoompan},subtitles='{escaped_sub_path}'[outv]"
+        filter_complex = f"[0:v]scale=3240:5760:flags=lanczos,{zoompan},{box_chain}subtitles='{escaped_sub_path}'[outv]"
 
     ffmpeg = get_ffmpeg_path()
     cmd = [
@@ -901,8 +993,10 @@ def build_scene_video_cmd(
         "-map", "[outv]",
         "-map", "1:a",
         "-c:v", "libx264",
-        "-preset", "fast",
-        "-crf", "22",
+        # Higher visual quality: crf 18 is near-visually-lossless (was 22, which
+        # softened the medium-quality art), preset medium encodes more efficiently.
+        "-preset", "medium",
+        "-crf", "18",
         "-c:a", "aac",
         "-b:a", "192k",
         "-ar", "44100",
@@ -940,8 +1034,10 @@ def build_concat_cmd(
         "-safe", "0",
         "-i", str(concat_list_path),
         "-c:v", "libx264",
-        "-preset", "fast",
-        "-crf", "22",
+        # Higher visual quality: crf 18 is near-visually-lossless (was 22, which
+        # softened the medium-quality art), preset medium encodes more efficiently.
+        "-preset", "medium",
+        "-crf", "18",
         "-c:a", "aac",
         "-b:a", "192k",
         "-ar", "44100",
@@ -1017,8 +1113,10 @@ def build_crossfade_concat_cmd(
         "-map", "[outv]",
         "-map", "[outa]",
         "-c:v", "libx264",
-        "-preset", "fast",
-        "-crf", "22",
+        # Higher visual quality: crf 18 is near-visually-lossless (was 22, which
+        # softened the medium-quality art), preset medium encodes more efficiently.
+        "-preset", "medium",
+        "-crf", "18",
         "-c:a", "aac",
         "-b:a", "192k",
         "-ar", "44100",

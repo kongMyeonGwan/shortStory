@@ -271,10 +271,11 @@ class TestSubtitleRenderSmoke(unittest.TestCase):
             self.assertIn("한글 정상", self._visible_text(ass_text))
             self.assertIn("출력", self._visible_text(ass_text))
             fields = self._style_fields(ass_text)
-            self.assertEqual(fields["BorderStyle"], "1")
-            self.assertEqual(fields["Outline"], "7")
-            self.assertEqual(fields["Shadow"], "2")
-            self.assertEqual(fields["BackColour"], "&H00000000")
+            self.assertEqual(fields["BorderStyle"], "1")          # outline only
+            self.assertEqual(fields["PrimaryColour"], "&H00FFFFFF")
+            # The translucent box is drawn by ffmpeg drawbox, not the ASS — no
+            # leftover inline box-alpha tag here.
+            self.assertNotIn("\\4a", ass_text)
             self.assertNotIn("\\N", ass_text)
 
             ass_filter_path = str(ass_path.resolve()).replace("\\", "/")

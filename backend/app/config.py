@@ -26,7 +26,20 @@ class Settings(BaseSettings):
     # Override via STRUCTURE_MODEL env var; switch back to thinking_model for production quality.
     structure_model: str = "gpt-4o-mini"
     image_model: str = "gpt-image-1-mini"
+    # gpt-image quality tier: "low" | "medium" | "high". Trades cost for fidelity.
+    # medium (1024x1536) ≈ $0.015/image vs low ≈ $0.006. Override via IMAGE_QUALITY env.
+    image_quality: str = "medium"
     tts_model: str = "eleven_flash_v2_5"
+
+    # ── Subtitle ──────────────────────────────────────────────
+    # Translucency of the caption box, as an ASS alpha byte (00=opaque .. FF=clear).
+    # Applied inline via \4a because libass ignores the Style BackColour alpha for
+    # BorderStyle=3. "&H60" ≈ 62% opaque — background shows through slightly,
+    # matching now.mp4's translucent bar.
+    subtitle_box_alpha: str = "&H60"
+    # Vertical position of the caption as a fraction of frame height (0=top,
+    # 1=bottom). 0.50 = exact vertical centre, matching now.mp4.
+    subtitle_y_ratio: float = 0.50
 
     # ── Output ────────────────────────────────────────────────
     output_dir: str = "./outputs"
@@ -48,6 +61,14 @@ class Settings(BaseSettings):
     crossfade_duration: float = 0.6
     bgm_name: str = "moonlight"
     bgm_volume: float = 0.27
+
+    # ── Testing / Cost control ────────────────────────────────
+    # When true, ALL paid external calls (OpenAI text+image, ElevenLabs TTS) are
+    # replaced by local deterministic mocks so the full pipeline can run end-to-end
+    # at zero cost. The real story-structure / blueprint / QA logic still runs on
+    # mock text, so gate behaviour is exercised; only the network calls are faked.
+    # Enable with `USE_MOCK_APIS=1` in the environment (never leave on in prod).
+    use_mock_apis: bool = False
 
     # ── Server ────────────────────────────────────────────────
     host: str = "0.0.0.0"

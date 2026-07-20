@@ -12,7 +12,7 @@ class GenerateRequest(BaseModel):
     """User-submitted video generation request."""
     topic: str = Field(..., min_length=1, max_length=200, description="Video topic / keyword")
     language: str = Field(default="ko", description="Language code: 'ko' or 'en'")
-    duration_seconds: int = Field(default=60, ge=20, le=240, description="Target video duration in seconds")
+    duration_seconds: int = Field(default=60, ge=20, description="Target video duration in seconds (no upper cap; scales to user story length)")
     bgm_name: Optional[str] = Field(default="moonlight", description="BGM choice, or 'none'")
     use_crossfade: bool = Field(default=True, description="Whether to use crossfade transitions")
     crossfade_duration: float = Field(default=0.6, description="Crossfade transition duration in seconds")
@@ -21,6 +21,7 @@ class GenerateRequest(BaseModel):
     bypass_validation: bool = Field(default=False, description="Bypass original work validation check")
     story: Optional[str] = Field(default=None, description="Custom manual story script to use directly")
     story_profile: Optional[str] = Field(default=None, description="Optional Story Profile ruleset override")
+    manual_verbatim: bool = Field(default=False, description="Use the manual story text verbatim (only split into cards; no AI rewrite/hook/lesson)")
 
 
 # ── Script ────────────────────────────────────────────────────
@@ -52,6 +53,16 @@ class Script(BaseModel):
     title: str
     character_sheet: Optional[str] = Field(default="", description="Description of the main character(s) for consistency across scene images")
     scenes: list[ScriptScene]
+
+    # ── Final-safety-net metadata (F4-pre) ────────────────────────
+    # A real LLM-generated script leaves these at their defaults. They are set
+    # ONLY when generate_script falls back to a local mock script because every
+    # provider candidate was exhausted. n8n / downstream MUST treat is_mock=True
+    # as a degraded safety-net result, not a normal success.
+    is_mock: bool = Field(default=False, description="True only when this script came from the mock safety net (all providers exhausted)")
+    mock_reason: Optional[str] = Field(default=None, description="Terminal ErrorClass that triggered the mock (e.g. 'MODEL_NOT_FOUND', 'RATE_LIMITED', 'TRANSIENT')")
+    provider_chain: list[str] = Field(default_factory=list, description="Ordered provider:model candidates that were attempted for this call")
+    exhausted_providers: list[str] = Field(default_factory=list, description="provider:model candidates that failed/were blocked before the mock fired")
 
 
 # ── Story Structure ───────────────────────────────────────────
@@ -101,6 +112,7 @@ class StoryStructure(BaseModel):
     central_question: str = Field(default="What change gives this story its meaning?", description="The story's driving dramatic question")
     theme_statement: str = Field(default="Preserve the core transformation, consequence, and emotional resolution.", description="One-sentence thematic thesis")
     emotional_line: dict = Field(default_factory=dict, description="Emotion per stage: opening/rising/crisis/climax/resolution")
+    key_terms: list[str] = Field(default_factory=list, description="Original proper nouns / places / pivotal events the narration MUST use verbatim (e.g. 인당수, 공양미 삼백석, 연꽃 환생) — not generic paraphrases")
     assets: list[StoryAsset] = Field(default_factory=list)
     characters: list[StoryCharacter] = Field(default_factory=list)
     events: list[StoryEvent] = Field(default_factory=list)

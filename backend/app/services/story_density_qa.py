@@ -47,7 +47,10 @@ def _expected_band(story_plan: dict[str, Any], story_blueprint: dict[str, Any]) 
         return {"min": 12, "max": 24}
     if duration <= 200:
         return {"min": 15, "max": 32}
-    return {"min": 18, "max": 42}
+    if duration <= 300:
+        return {"min": 18, "max": 42}
+    # Long-form (> 300s): scale with duration to match _density_expectations.
+    return {"min": int(round(duration / 18.0)), "max": int(round(duration / 7.0))}
 
 
 def build_story_density_report(

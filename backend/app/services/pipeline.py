@@ -20,7 +20,7 @@ from typing import AsyncGenerator, Optional
 
 from app.config import settings
 from app.models import GenerateRequest, Script, JobStep, SSEEvent
-from app.services.script_generator import generate_script, analyze_topic_essence, extract_story_structure
+from app.services.script_generator import generate_script, analyze_topic_essence, extract_story_structure, ai_client
 from app.services.callback_qa import build_callback_qa_report
 from app.services.emotion_qa import build_emotion_qa_report
 from app.services.symbol_visual_consistency_qa import build_symbol_visual_consistency_report
@@ -59,7 +59,7 @@ from app.services.tts_generator import generate_all_audio_with_timestamps
 from app.services.video_composer import compose_video
 from app.services.story_continuity import (
     build_scene_continuity_prompt_map,
-    build_story_continuity_qa_report,
+    build_story_continuity_qa_report_async,
     build_story_state_ledger_artifact,
     build_story_state_timeline_artifact,
     build_theme_state_timeline_artifact,
@@ -86,6 +86,18 @@ logger = logging.getLogger(__name__)
 
 # In-memory job store (replace with Redis/DB for production)
 jobs: dict[str, dict] = {}
+
+
+def _script_payload_for_client(script: Script) -> dict:
+    """Serialize a Script for the SSE client, stripping markdown markers from
+    narration. '**' (and friends) are internal styling artifacts, never valid
+    display text, so they must not reach the frontend preview."""
+    payload = json.loads(script.model_dump_json())
+    for scene in payload.get("scenes", []):
+        narration = scene.get("narration")
+        if isinstance(narration, str):
+            scene["narration"] = narration.replace("**", "").replace("__", "").replace("`", "")
+    return payload
 
 
 def _write_json_report(job_dir: Path, filename: str, report: dict) -> Path:
@@ -156,6 +168,8 @@ def _write_final_cinematic_score_report(
     script: Script | None = None,
     audio_results: list[dict] | None = None,
     subtitles: list | None = None,
+    qa_capabilities: dict[str, bool] | None = None,
+    ruleset: str | None = None,
 ) -> dict:
     report = build_final_cinematic_score_report(
         reports=_collect_available_reports(local_vars),
@@ -166,8 +180,12 @@ def _write_final_cinematic_score_report(
     report_path = _write_json_report(job_dir, "final_cinematic_score_report.json", report)
     jobs[job_id]["final_cinematic_score_status"] = report["status"]
     jobs[job_id]["final_cinematic_score_report_path"] = str(report_path)
+    # Happy Prince enforces the cinematic score floor; structure-driven stories treat
+    # it as a soft quality signal so an unattended run still produces the MP4.
     if report["status"] != "PASS":
-        raise RuntimeError(f"Final Cinematic Score failed: {report['issues']}")
+        if _qa_enabled(qa_capabilities or {}, "profile_specific_final_story"):
+            raise RuntimeError(f"Final Cinematic Score failed: {report['issues']}")
+        logger.warning("Final Cinematic Score below floor (soft, ruleset=%s): %s", ruleset, report["issues"])
     return report
 
 
@@ -230,7 +248,9 @@ def _write_subtitle_qa_report(job_dir: Path, subtitles: list[SubtitleSpec], max_
     return report
 
 
-def _write_story_continuity_artifacts(script: Script, topic: str, job_dir: Path, story_blueprint: dict | None = None, story_structure=None) -> tuple[dict, dict, dict[int, str], list[dict]]:
+async def _write_story_continuity_artifacts(script: Script, topic: str, job_dir: Path, story_blueprint: dict | None = None, story_structure=None, continuity_ai_client=None, continuity_advisory: bool = False) -> tuple[dict, dict, dict[int, str], list[dict]]:
+    # Default to the shared client; tests inject a mock so they never hit the real LLM.
+    continuity_ai_client = continuity_ai_client if continuity_ai_client is not None else ai_client
     trace = build_story_state_trace(script, topic=topic, story_blueprint=story_blueprint, story_structure=story_structure)
     trace_path = job_dir / "story_state_trace.json"
     trace_path.write_text(json.dumps(trace, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -265,7 +285,10 @@ def _write_story_continuity_artifacts(script: Script, topic: str, job_dir: Path,
     visual_style_timeline_path = job_dir / "visual_style_timeline.json"
     visual_style_timeline_path.write_text(json.dumps(visual_style_timeline, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    report = build_story_continuity_qa_report(script, trace)
+    # LLM-judged report: heuristics flag candidates, the judge discards false
+    # positives (an apple that is eaten, a flashback) so a job only fails on a
+    # genuine contradiction. Fails open on the judge — never on the story.
+    report = await build_story_continuity_qa_report_async(script, trace, continuity_ai_client, job_id=job_dir.name)
     report_path = job_dir / "story_continuity_qa_report.json"
     report.update({
         "story_state_trace_path": str(trace_path),
@@ -284,7 +307,14 @@ def _write_story_continuity_artifacts(script: Script, topic: str, job_dir: Path,
     })
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     if report["status"] != "PASS":
-        raise RuntimeError(f"Story Continuity QA failed: {report['issues']}")
+        if continuity_advisory:
+            # Manual stories are human-authored: the user already vetted the plot, so
+            # a "contradiction" here is almost always an LLM false positive (e.g. a
+            # dementia character's selective memory). Log it, but never fail the job —
+            # failing wastes the paid script/structure generation that already ran.
+            logger.warning("Story Continuity QA not PASS but advisory (manual story): %s", report["issues"])
+        else:
+            raise RuntimeError(f"Story Continuity QA failed: {report['issues']}")
 
     return trace, report, build_scene_continuity_prompt_map(trace), ledger_artifact["ledger"]
 
@@ -741,6 +771,7 @@ async def run_pipeline(
             essence=essence_md if not request.story else request.story,
             story_plan=story_plan,
             story_structure=story_structure,
+            voice_speed_factor=request.voice_speed_factor,
         )
         story_blueprint_path = job_dir / "story_blueprint.json"
         story_blueprint_path.write_text(json.dumps(story_blueprint, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -761,19 +792,33 @@ async def run_pipeline(
             style_prefix=style_prefix,
             voice_speed_factor=request.voice_speed_factor,
             manual_story=request.story,
+            manual_verbatim=getattr(request, "manual_verbatim", False),
             story_blueprint=story_blueprint,
         )
+
+        # Verbatim manual mode splits the user's own text, so the resulting scene
+        # count follows the story's natural length rather than the duration-derived
+        # blueprint. Retarget the blueprint to the actual scene count (same tool the
+        # JSON-import path uses) so blueprint-coupled QA (duration structure, density,
+        # scene purpose, ...) validate against a matching plan instead of failing on a
+        # scene-count mismatch.
+        if getattr(request, "manual_verbatim", False) and request.story:
+            story_blueprint = retarget_story_blueprint_to_scene_count(
+                story_blueprint, len(script.scenes), request.duration_seconds
+            )
+            story_blueprint_path.write_text(json.dumps(story_blueprint, ensure_ascii=False, indent=2), encoding="utf-8")
 
         # Save script JSON for reference
         script_path = job_dir / "script.json"
         script_path.write_text(script.model_dump_json(indent=2), encoding="utf-8")
 
-        story_state_trace, story_continuity_qa_report, scene_continuity_prompts, scene_state_ledger = _write_story_continuity_artifacts(
+        story_state_trace, story_continuity_qa_report, scene_continuity_prompts, scene_state_ledger = await _write_story_continuity_artifacts(
             script=script,
             topic=request.topic,
             job_dir=job_dir,
             story_blueprint=story_blueprint,
             story_structure=story_structure,
+            continuity_advisory=bool(getattr(request, "story", None)),
         )
         jobs[job_id]["story_continuity_qa_status"] = story_continuity_qa_report["status"]
         jobs[job_id]["story_continuity_qa_report_path"] = story_continuity_qa_report["story_continuity_qa_report_path"]
@@ -792,6 +837,12 @@ async def run_pipeline(
         if event_dependency_report["status"] != "PASS":
             raise RuntimeError(f"Event Dependency Graph failed: {event_dependency_report['issues']}")
 
+        # Verbatim manual mode: the scene count follows the user's own text, so
+        # duration/scene-count/length-structure QAs (which police AI-planned pacing)
+        # are downgraded to advisory. The user explicitly chose "use my story as-is",
+        # so a short story yielding a short video is intended, not an error.
+        _verbatim_mode = bool(getattr(request, "manual_verbatim", False) and getattr(request, "story", None))
+
         duration_structure_qa_report = build_duration_structure_qa_report(story_blueprint, script, story_state_trace)
         duration_structure_qa_report_path = job_dir / "duration_structure_qa_report.json"
         duration_structure_qa_report.update({"duration_structure_qa_report_path": str(duration_structure_qa_report_path)})
@@ -799,20 +850,23 @@ async def run_pipeline(
         jobs[job_id]["duration_structure_qa_status"] = duration_structure_qa_report["status"]
         jobs[job_id]["duration_structure_qa_report_path"] = str(duration_structure_qa_report_path)
         if duration_structure_qa_report["status"] != "PASS":
-            raise RuntimeError(f"Duration Structure QA failed: {duration_structure_qa_report['issues']}")
+            if _verbatim_mode:
+                logger.warning("Verbatim mode: Duration Structure QA not PASS but advisory: %s", duration_structure_qa_report["issues"])
+            else:
+                raise RuntimeError(f"Duration Structure QA failed: {duration_structure_qa_report['issues']}")
 
         story_density_report = build_story_density_report(story_plan, story_blueprint, script, story_state_trace)
         story_density_report_path = _write_json_report(job_dir, "story_density_report.json", story_density_report)
         jobs[job_id]["story_density_status"] = story_density_report["status"]
         jobs[job_id]["story_density_report_path"] = str(story_density_report_path)
-        if story_density_report["status"] != "PASS" and _qa_enabled(qa_capabilities, "story_density"):
+        if story_density_report["status"] != "PASS" and _qa_enabled(qa_capabilities, "story_density") and not _verbatim_mode:
             raise RuntimeError(f"Story Density QA failed: {story_density_report['issues']}")
 
         scene_purpose_report = build_scene_purpose_report(story_blueprint, script, story_state_trace)
         scene_purpose_report_path = _write_json_report(job_dir, "scene_purpose_report.json", scene_purpose_report)
         jobs[job_id]["scene_purpose_status"] = scene_purpose_report["status"]
         jobs[job_id]["scene_purpose_report_path"] = str(scene_purpose_report_path)
-        if scene_purpose_report["status"] != "PASS" and _qa_enabled(qa_capabilities, "scene_purpose"):
+        if scene_purpose_report["status"] != "PASS" and _qa_enabled(qa_capabilities, "scene_purpose") and not _verbatim_mode:
             raise RuntimeError(f"Scene Purpose QA failed: {scene_purpose_report['issues']}")
 
         repetition_qa_report = build_repetition_qa_report(script, story_blueprint)
@@ -828,7 +882,7 @@ async def run_pipeline(
             step=JobStep.SCRIPT,
             progress=15.0,
             message=f"✅ 대본 완성: '{script.title}' ({len(script.scenes)}개 장면)",
-            data=json.loads(script.model_dump_json()),
+            data=_script_payload_for_client(script),
         )
 
         # ══════════════════════════════════════════════════════════
@@ -885,8 +939,16 @@ async def run_pipeline(
         )
         jobs[job_id]["image_vision_qa_status"] = image_vision_qa_report["status"]
         jobs[job_id]["image_vision_qa_report_path"] = str(image_vision_qa_report_path)
+        # Happy Prince enforces vision QA strictly (proven asset fields). Structure-driven
+        # stories treat vision asset drift as a soft warning so a single continuity miss
+        # doesn't kill an unattended run; the report still records the FAIL for review.
         if image_vision_qa_report["status"] != "PASS":
-            raise RuntimeError(f"Image Vision QA failed: {image_vision_qa_report['issues']}")
+            if _qa_enabled(qa_capabilities, "profile_specific_vision"):
+                raise RuntimeError(f"Image Vision QA failed: {image_vision_qa_report['issues']}")
+            logger.warning(
+                "Image Vision QA reported issues (soft, ruleset=%s): %s",
+                selected_ruleset, image_vision_qa_report["issues"],
+            )
 
         image_story_alignment_report = build_image_story_alignment_report(script, story_blueprint, image_vision_qa_report, scene_state_ledger)
         image_story_alignment_report_path = job_dir / "image_story_alignment_report.json"
@@ -1004,7 +1066,7 @@ async def run_pipeline(
         if visual_style_drift_report["status"] != "PASS" and _qa_enabled(qa_capabilities, "visual_style_drift"):
             raise RuntimeError(f"Visual Style Drift QA failed: {visual_style_drift_report['issues']}")
 
-        scene_importance_report = build_scene_importance_report(scene_state_ledger)
+        scene_importance_report = build_scene_importance_report(scene_state_ledger, story_blueprint)
         scene_importance_report_path = job_dir / "scene_importance_report.json"
         scene_importance_report.update({"scene_importance_report_path": str(scene_importance_report_path)})
         scene_importance_report_path.write_text(json.dumps(scene_importance_report, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1022,7 +1084,7 @@ async def run_pipeline(
         if shot_plan_report["status"] != "PASS" and _qa_enabled(qa_capabilities, "shot_plan"):
             raise RuntimeError(f"Shot Planner failed: {shot_plan_report['issues']}")
 
-        emotion_curve_report = build_emotion_curve_report(story_state_trace, emotion_qa_report)
+        emotion_curve_report = build_emotion_curve_report(story_state_trace, emotion_qa_report, story_blueprint=story_blueprint)
         emotion_curve_report_path = job_dir / "emotion_curve_report.json"
         emotion_curve_report.update({"emotion_curve_report_path": str(emotion_curve_report_path)})
         emotion_curve_report_path.write_text(json.dumps(emotion_curve_report, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1265,18 +1327,20 @@ async def run_pipeline(
                     next_pre_pause = getattr(settings, "pre_pause_seconds", 0.05)
                     post_pause = max(0.1, round(0.5 - next_pre_pause, 2))
             else:
-                target_scene_dur = round(request.duration_seconds / len(script.scenes), 1)
+                # Pacing follows the NARRATION, not a fixed per-scene target. Each
+                # scene lasts about as long as its narration plus the minimal gap
+                # needed for a clean transition — so a short line moves on to the
+                # next image instead of holding on a frozen frame (the old
+                # target_scene_dur padding could add multiple seconds of silence).
                 if request.use_crossfade:
-                    # If using crossfade transitions, narration of the next scene starts 0.2s after the transition completes.
+                    # Next scene's narration starts 0.2s after the transition completes.
                     pre_pause = request.crossfade_duration + 0.20
-                    needed_post_pause = target_scene_dur - pre_pause - original_duration
-                    # The post-pause must also be at least equal to crossfade_duration to prevent current narration bleed.
-                    post_pause = max(request.crossfade_duration, round(needed_post_pause, 2))
+                    # Only enough tail to cover the crossfade so this narration does
+                    # not bleed into the next scene; no target-filling silence.
+                    post_pause = request.crossfade_duration
                 else:
                     pre_pause = getattr(settings, "pre_pause_seconds", 0.05)
-                    needed_post_pause = target_scene_dur - pre_pause - original_duration
-                    post_pause_min = getattr(settings, "post_pause_seconds_min", 0.15)
-                    post_pause = max(post_pause_min, round(needed_post_pause, 2))
+                    post_pause = getattr(settings, "post_pause_seconds_min", 0.15)
 
 
             if pre_pause > 0.0 or post_pause > 0.0:
@@ -1393,6 +1457,8 @@ async def run_pipeline(
             script=script,
             audio_results=audio_results,
             subtitles=all_subtitles,
+            qa_capabilities=qa_capabilities,
+            ruleset=selected_ruleset,
         )
         if final_mp4_qa_report["status"] != "PASS":
             raise RuntimeError(f"Final MP4 QA failed: {final_mp4_qa_report['issues']}")
@@ -1598,11 +1664,12 @@ async def run_pipeline_from_json(
         script_path = job_dir / "script.json"
         script_path.write_text(script.model_dump_json(indent=2), encoding="utf-8")
 
-        story_state_trace, story_continuity_qa_report, scene_continuity_prompts, scene_state_ledger = _write_story_continuity_artifacts(
+        story_state_trace, story_continuity_qa_report, scene_continuity_prompts, scene_state_ledger = await _write_story_continuity_artifacts(
             script=script,
             topic=title,
             job_dir=job_dir,
             story_blueprint=story_blueprint,
+            continuity_advisory=True,  # JSON-import scripts are user-supplied → advisory
         )
         jobs[job_id]["story_continuity_qa_status"] = story_continuity_qa_report["status"]
         jobs[job_id]["story_continuity_qa_report_path"] = story_continuity_qa_report["story_continuity_qa_report_path"]
@@ -1621,6 +1688,12 @@ async def run_pipeline_from_json(
         if event_dependency_report["status"] != "PASS":
             raise RuntimeError(f"Event Dependency Graph failed: {event_dependency_report['issues']}")
 
+        # Verbatim manual mode: the scene count follows the user's own text, so
+        # duration/scene-count/length-structure QAs (which police AI-planned pacing)
+        # are downgraded to advisory. The user explicitly chose "use my story as-is",
+        # so a short story yielding a short video is intended, not an error.
+        _verbatim_mode = bool(getattr(request, "manual_verbatim", False) and getattr(request, "story", None))
+
         duration_structure_qa_report = build_duration_structure_qa_report(story_blueprint, script, story_state_trace)
         duration_structure_qa_report_path = job_dir / "duration_structure_qa_report.json"
         duration_structure_qa_report.update({"duration_structure_qa_report_path": str(duration_structure_qa_report_path)})
@@ -1628,20 +1701,23 @@ async def run_pipeline_from_json(
         jobs[job_id]["duration_structure_qa_status"] = duration_structure_qa_report["status"]
         jobs[job_id]["duration_structure_qa_report_path"] = str(duration_structure_qa_report_path)
         if duration_structure_qa_report["status"] != "PASS":
-            raise RuntimeError(f"Duration Structure QA failed: {duration_structure_qa_report['issues']}")
+            if _verbatim_mode:
+                logger.warning("Verbatim mode: Duration Structure QA not PASS but advisory: %s", duration_structure_qa_report["issues"])
+            else:
+                raise RuntimeError(f"Duration Structure QA failed: {duration_structure_qa_report['issues']}")
 
         story_density_report = build_story_density_report(story_plan, story_blueprint, script, story_state_trace)
         story_density_report_path = _write_json_report(job_dir, "story_density_report.json", story_density_report)
         jobs[job_id]["story_density_status"] = story_density_report["status"]
         jobs[job_id]["story_density_report_path"] = str(story_density_report_path)
-        if story_density_report["status"] != "PASS" and _qa_enabled(qa_capabilities, "story_density"):
+        if story_density_report["status"] != "PASS" and _qa_enabled(qa_capabilities, "story_density") and not _verbatim_mode:
             raise RuntimeError(f"Story Density QA failed: {story_density_report['issues']}")
 
         scene_purpose_report = build_scene_purpose_report(story_blueprint, script, story_state_trace)
         scene_purpose_report_path = _write_json_report(job_dir, "scene_purpose_report.json", scene_purpose_report)
         jobs[job_id]["scene_purpose_status"] = scene_purpose_report["status"]
         jobs[job_id]["scene_purpose_report_path"] = str(scene_purpose_report_path)
-        if scene_purpose_report["status"] != "PASS" and _qa_enabled(qa_capabilities, "scene_purpose"):
+        if scene_purpose_report["status"] != "PASS" and _qa_enabled(qa_capabilities, "scene_purpose") and not _verbatim_mode:
             raise RuntimeError(f"Scene Purpose QA failed: {scene_purpose_report['issues']}")
 
         repetition_qa_report = build_repetition_qa_report(script, story_blueprint)
@@ -1657,7 +1733,7 @@ async def run_pipeline_from_json(
             step=JobStep.SCRIPT,
             progress=10.0,
             message=f"📋 대본 로딩 완료: '{title}' ({len(scenes)}개 장면)",
-            data=json.loads(script.model_dump_json()),
+            data=_script_payload_for_client(script),
         )
 
         # ── Images ──
@@ -1693,8 +1769,16 @@ async def run_pipeline_from_json(
         )
         jobs[job_id]["image_vision_qa_status"] = image_vision_qa_report["status"]
         jobs[job_id]["image_vision_qa_report_path"] = str(image_vision_qa_report_path)
+        # Happy Prince enforces vision QA strictly (proven asset fields). Structure-driven
+        # stories treat vision asset drift as a soft warning so a single continuity miss
+        # doesn't kill an unattended run; the report still records the FAIL for review.
         if image_vision_qa_report["status"] != "PASS":
-            raise RuntimeError(f"Image Vision QA failed: {image_vision_qa_report['issues']}")
+            if _qa_enabled(qa_capabilities, "profile_specific_vision"):
+                raise RuntimeError(f"Image Vision QA failed: {image_vision_qa_report['issues']}")
+            logger.warning(
+                "Image Vision QA reported issues (soft, ruleset=%s): %s",
+                selected_ruleset, image_vision_qa_report["issues"],
+            )
 
         image_story_alignment_report = build_image_story_alignment_report(script, story_blueprint, image_vision_qa_report, scene_state_ledger)
         image_story_alignment_report_path = job_dir / "image_story_alignment_report.json"
@@ -1812,7 +1896,7 @@ async def run_pipeline_from_json(
         if visual_style_drift_report["status"] != "PASS" and _qa_enabled(qa_capabilities, "visual_style_drift"):
             raise RuntimeError(f"Visual Style Drift QA failed: {visual_style_drift_report['issues']}")
 
-        scene_importance_report = build_scene_importance_report(scene_state_ledger)
+        scene_importance_report = build_scene_importance_report(scene_state_ledger, story_blueprint)
         scene_importance_report_path = job_dir / "scene_importance_report.json"
         scene_importance_report.update({"scene_importance_report_path": str(scene_importance_report_path)})
         scene_importance_report_path.write_text(json.dumps(scene_importance_report, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1830,7 +1914,7 @@ async def run_pipeline_from_json(
         if shot_plan_report["status"] != "PASS" and _qa_enabled(qa_capabilities, "shot_plan"):
             raise RuntimeError(f"Shot Planner failed: {shot_plan_report['issues']}")
 
-        emotion_curve_report = build_emotion_curve_report(story_state_trace, emotion_qa_report)
+        emotion_curve_report = build_emotion_curve_report(story_state_trace, emotion_qa_report, story_blueprint=story_blueprint)
         emotion_curve_report_path = job_dir / "emotion_curve_report.json"
         emotion_curve_report.update({"emotion_curve_report_path": str(emotion_curve_report_path)})
         emotion_curve_report_path.write_text(json.dumps(emotion_curve_report, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -2056,20 +2140,18 @@ async def run_pipeline_from_json(
                     next_pre_pause = getattr(settings, "pre_pause_seconds", 0.05)
                     post_pause = max(0.1, round(0.5 - next_pre_pause, 2))
             else:
-                total_hint_duration = sum(getattr(s, "duration_hint", 6.0) or 6.0 for s in scenes)
-                target_scene_dur = round(total_hint_duration / len(scenes), 1)
+                # Pacing follows the NARRATION, not a fixed per-scene target: each
+                # scene lasts about as long as its narration plus the minimal gap
+                # for a clean transition, so a short line advances to the next image
+                # instead of holding on a frozen frame.
                 if use_crossfade:
-                    # If using crossfade transitions, narration of the next scene starts 0.2s after the transition completes.
+                    # Next scene's narration starts 0.2s after the transition completes.
                     pre_pause = crossfade_duration + 0.20
-                    needed_post_pause = target_scene_dur - pre_pause - original_duration
-                    # The post-pause must also be at least equal to crossfade_duration to prevent current narration bleed.
-                    post_pause = max(crossfade_duration, round(needed_post_pause, 2))
+                    # Only enough tail to cover the crossfade (no target-filling silence).
+                    post_pause = crossfade_duration
                 else:
                     pre_pause = getattr(settings, "pre_pause_seconds", 0.05)
-                    needed_post_pause = target_scene_dur - pre_pause - original_duration
-                    post_pause_min = getattr(settings, "post_pause_seconds_min", 0.15)
-                    post_pause_max = getattr(settings, "post_pause_seconds_max", 0.25)
-                    post_pause = max(post_pause_min, min(post_pause_max, round(needed_post_pause, 2)))
+                    post_pause = getattr(settings, "post_pause_seconds_min", 0.15)
 
             if pre_pause > 0.0 or post_pause > 0.0:
                 logger.info(f"Adding pre-pause {pre_pause}s and post-pause {post_pause}s silence to scene {scene.scene_number}...")
@@ -2174,6 +2256,8 @@ async def run_pipeline_from_json(
             script=script,
             audio_results=audio_results,
             subtitles=all_subtitles,
+            qa_capabilities=qa_capabilities,
+            ruleset=selected_ruleset,
         )
 
         # ── Complete ──

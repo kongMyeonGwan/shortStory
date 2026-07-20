@@ -34,7 +34,9 @@ def _duration_band(duration_seconds: int) -> tuple[int, int]:
         return 18, 22
     if duration_seconds <= 200:
         return 27, 32
-    return 36, 40
+    # Long-form (> 200s): accept a band around the (now duration-scaled) target
+    # so 10-15 min videos aren't rejected for having more than 40 scenes.
+    return max(36, target - 4), target + 4
 
 
 def _event_positions(trace: dict[str, Any]) -> dict[str, int]:
@@ -185,9 +187,12 @@ def build_duration_structure_qa_report(
     warnings: list[dict[str, Any]] = []
     scene_results: list[dict[str, Any]] = []
     duration_seconds = int(story_blueprint.get("duration_seconds", 60) or 60)
-    target_count = int(story_blueprint.get("target_scene_count", calculate_target_scene_count(duration_seconds)) or 0)
+    # Scene-count band follows the EFFECTIVE duration (duration × speed) so it agrees
+    # with the blueprint's speed-aware target_scene_count.
+    effective_seconds = int(story_blueprint.get("effective_seconds", duration_seconds) or duration_seconds)
+    target_count = int(story_blueprint.get("target_scene_count", calculate_target_scene_count(effective_seconds)) or 0)
     actual_count = len(script.scenes)
-    low, high = _duration_band(duration_seconds)
+    low, high = _duration_band(effective_seconds)
 
     # Check 1: Blueprint target within duration band
     if target_count < low or target_count > high:

@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import json
+import logging
 import re
 from typing import Any
 
 from app.models import Script
+
+logger = logging.getLogger(__name__)
 
 
 HAPPY_PRINCE_RULESET = "happy_prince"
@@ -119,6 +123,14 @@ GENERIC_OBJECTS = {
     "staff": ("staff", "wand", "cane", "지팡이"),
 }
 
+# Continuity QA is LLM-first (Option A): the keyword heuristics below only
+# produce non-binding *candidate hints*. The real verdict comes from an LLM that
+# reads the whole story (build_story_continuity_qa_report_async), so it catches
+# breaks the heuristic misses (false negatives) and ignores the false positives it
+# raises. The judge fails OPEN — if the LLM is unreachable it degrades to the raw
+# heuristic verdict, so a genuine break the heuristic *did* catch is still
+# surfaced, and LLM downtime never kills a job. See judge_continuity_issues_async.
+
 APPEAR_MARKERS = ("appeared", "appears", "found", "held", "carried", "등장", "나타", "들고", "쥐고", "보이")
 TRANSFER_MARKERS = ("give", "gave", "hand", "handed", "pass", "passed", "deliver", "delivered", "carry", "carried", "건네", "전해", "전달", "주었", "줬", "나누")
 RESTORE_MARKERS = ("restore", "restored", "returned", "back", "again", "복원", "되돌", "다시", "돌아")
@@ -145,7 +157,8 @@ def _scene_text(scene: Any) -> str:
 
 
 def _extract_visual_state(image_prompt: str) -> str:
-    match = re.search(r"\[VISUAL_STATE:\s*(.+?)\]", image_prompt or "", re.IGNORECASE | re.DOTALL)
+    # Tolerate nested single-level [...] groups inside the tag.
+    match = re.search(r"\[VISUAL_STATE:\s*((?:[^\[\]]|\[[^\[\]]*\])*)\]", image_prompt or "", re.IGNORECASE | re.DOTALL)
     return match.group(1).strip() if match else ""
 
 
@@ -357,10 +370,56 @@ def _event(event_type: str, scene_number: int, source_text: str, state_delta: di
     }
 
 
+def _blueprint_events_from_context(scene_context: dict[str, Any] | None, scene_number: int) -> list[dict[str, Any]]:
+    """Turn the blueprint beat's own event into canonical scene events.
+
+    The blueprint is the single source of truth: the duration engine already assigned
+    each scene its event (e.g. shim_cheong_jumps_into_indangsu). We surface that event
+    verbatim rather than re-deriving it from narration text.
+
+    Accepts a str (current schema) or a list of strings (future multi-event beats),
+    preserving order. Beats without an event yield an empty list.
+    """
+    if not isinstance(scene_context, dict):
+        return []
+    raw = scene_context.get("event")
+    if raw is None:
+        return []
+    values = raw if isinstance(raw, (list, tuple)) else [raw]
+    events: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for value in values:
+        event_type = str(value or "").strip()
+        if not event_type or event_type in seen:
+            continue
+        seen.add(event_type)
+        events.append({
+            "type": event_type,
+            "scene_number": scene_number,
+            "confidence": 1.0,
+            "source": "blueprint",
+        })
+    return events
+
+
 def extract_story_events(scene: Any, ruleset: str, state_before: dict[str, Any] | None = None, scene_context: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Extract canonical story events from narration/image metadata before state updates."""
     if ruleset != HAPPY_PRINCE_RULESET:
-        return _detect_generic_events(scene, state_before or {}, scene_context=scene_context)
+        # Generic event collection layer:
+        #   blueprint events (source of truth)  ->  object detection  ->  merge  ->  dedupe
+        scene_number = int(getattr(scene, "scene_number", 0) or 0)
+        merged: list[dict[str, Any]] = _blueprint_events_from_context(scene_context, scene_number)
+        seen_types = {str(event.get("type")) for event in merged if event.get("type")}
+        for event in _detect_generic_events(scene, state_before or {}, scene_context=scene_context):
+            event_type = str(event.get("type") or "")
+            # Skip object-detection events that duplicate a blueprint event; keep
+            # non-typed state-delta entries (e.g. {"type": "set", ...}) as-is.
+            if event_type and event_type in seen_types:
+                continue
+            if event_type:
+                seen_types.add(event_type)
+            merged.append(event)
+        return merged
 
     narration = getattr(scene, "narration", "") or ""
     image_prompt = getattr(scene, "image_prompt", "") or ""
@@ -1714,20 +1773,26 @@ def _check_generic_scene_qa(script: Script, trace: dict[str, Any]) -> list[dict[
         objects = state.get("objects", {})
         observed = _scene_text(scene)
         for key, aliases in GENERIC_OBJECTS.items():
+            # A removed object mentioned as present again is a *candidate* break.
+            # Whether it is a real contradiction (magic apple resurrected) or a
+            # natural recurrence (a consumable eaten/offered) is decided by the LLM
+            # judge in *_report_async, which reads the surrounding scene text.
             if objects.get(key, {}).get("present") is False and _mentions_present(observed, aliases):
                 _add_issue(issues, f"Removed object reappeared: {key}", scene.scene_number, "generic_removed_object_reappeared", {key: {"present": False}}, observed)
     return issues
 
 
-def build_story_continuity_qa_report(script: Script, trace: dict[str, Any]) -> dict[str, Any]:
-    ruleset = trace.get("ruleset")
-    if ruleset == HAPPY_PRINCE_RULESET:
-        issues = _check_happy_prince_scene_qa(script, trace)
-    else:
-        issues = _check_generic_scene_qa(script, trace)
-    return {
+def _collect_candidate_issues(script: Script, trace: dict[str, Any]) -> list[dict[str, Any]]:
+    """Run the heuristic rules and return raw candidate issues (pre-judgement)."""
+    if trace.get("ruleset") == HAPPY_PRINCE_RULESET:
+        return _check_happy_prince_scene_qa(script, trace)
+    return _check_generic_scene_qa(script, trace)
+
+
+def _shape_report(script: Script, trace: dict[str, Any], issues: list[dict[str, Any]], *, judge: dict[str, Any] | None = None) -> dict[str, Any]:
+    report = {
         "status": "FAIL" if issues else "PASS",
-        "ruleset": ruleset,
+        "ruleset": trace.get("ruleset"),
         "issues": issues,
         "scene_states": trace.get("scene_states", []),
         "scene_state_ledger": build_scene_state_ledger(trace),
@@ -1737,6 +1802,254 @@ def build_story_continuity_qa_report(script: Script, trace: dict[str, Any]) -> d
             "final_state": trace.get("final_state", {}),
         },
     }
+    if judge is not None:
+        report["judge"] = judge
+    return report
+
+
+def build_story_continuity_qa_report(script: Script, trace: dict[str, Any]) -> dict[str, Any]:
+    """Heuristic-only report (no LLM). Every flagged candidate is treated as real.
+
+    Kept for callers/tests that want the raw heuristic verdict. Production runs
+    should prefer ``build_story_continuity_qa_report_async``, which asks the LLM
+    judge to discard false positives before deciding to fail a job.
+    """
+    return _shape_report(script, trace, _collect_candidate_issues(script, trace))
+
+
+def _scene_by_number(script: Script) -> dict[int, Any]:
+    return {int(getattr(s, "scene_number", 0) or 0): s for s in script.scenes}
+
+
+def _story_block(script: Script) -> str:
+    lines = []
+    for scene in script.scenes:
+        n = int(getattr(scene, "scene_number", 0) or 0)
+        narration = _strip_markdown(getattr(scene, "narration", "") or "").strip()
+        visual = _extract_visual_state(getattr(scene, "image_prompt", "") or "").strip()
+        lines.append(f"[Scene {n}] narration: {narration}" + (f" | visual_state: {visual}" if visual else ""))
+    return "\n".join(lines)
+
+
+def _build_judge_messages(script: Script, candidate_hints: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Construct the judge prompt: the FULL story, plus heuristic hints (optional).
+
+    Option A design: the LLM is the *primary detector*, not just a filter. It reads
+    every scene and finds real continuity contradictions on its own, so it catches
+    breaks the keyword heuristic misses entirely (false negatives). The heuristic
+    hints are passed only as a non-binding checklist — the model may confirm,
+    dismiss, or ignore them and add its own findings. It returns each real break
+    as {scene, reason}.
+    """
+    story_block = _story_block(script)
+    if candidate_hints:
+        hint_block = "\n".join(
+            f'- scene {c.get("scene_number")}: {c.get("reason")}' for c in candidate_hints
+        )
+        hint_section = (
+            "\nA keyword pre-scanner flagged these as POSSIBLE issues. They are only "
+            "hints — many are false positives. Judge them on the story's actual "
+            "meaning, and do not limit yourself to this list:\n" + hint_block + "\n"
+        )
+    else:
+        hint_section = ""
+
+    system = (
+        "You are a story-continuity checker for short-form animated stories. Read "
+        "the FULL story and find GENUINE continuity contradictions — states that are "
+        "physically or logically impossible given earlier scenes.\n\n"
+        "⛔ A change by itself is NEVER a contradiction. An object being removed, "
+        "given away, lost, or destroyed, and a character dying, are normal STORY "
+        "EVENTS, not errors — do NOT report them. A contradiction exists ONLY when a "
+        "LATER scene shows the physically impossible REVERSAL of that event with no "
+        "in-story justification. So 'the ruby is removed' is fine on its own; it "
+        "becomes a contradiction ONLY if a later scene shows the ruby back on the "
+        "prince for no reason. You must be able to name BOTH scenes: the one that "
+        "removed/killed, AND the later one that impossibly undoes it.\n\n"
+        "A REAL contradiction includes: a dead character shown alive again in a "
+        "LATER scene with no spiritual/flashback/dream framing; a unique object "
+        "permanently given away or destroyed that REAPPEARS with its original owner "
+        "for no reason in a later scene; a consumed/removed object magically "
+        "restored with no in-story cause; an established trait (hair color, missing "
+        "eye) silently reverting in a later scene.\n\n"
+        "NOT a contradiction (do NOT report): a consumable or renewable object "
+        "recurring naturally (an apple offered in one scene and eaten in a later "
+        "scene; fruit, leaves, food, water); an object merely mentioned again "
+        "without being restored to a prior owner; anything inside a flashback, "
+        "dream, memory, or spiritual/heaven scene; normal emotional or plot "
+        "progression; a restoration that the story explicitly justifies (a spell, a "
+        "miracle, a time skip that is narrated).\n\n"
+        "⚠️ A character's MENTAL state — memory, recognition, knowledge, emotion, "
+        "belief, mood — is NOT a physical object and changes naturally. Do NOT flag "
+        "it as a contradiction. In particular, SELECTIVE or PARTIAL memory is real "
+        "and expected: a person with dementia/amnesia/trauma can forget a recent "
+        "person (their present-day son) yet still recognize an old memory (a "
+        "childhood sibling in an old photo) — this is poignant realism, NOT a "
+        "contradiction. Remembering one thing while forgetting another, recognizing "
+        "someone in one scene but not another, changing one's mind, or an emotional "
+        "shift are all normal human continuity, never a 'memory-capability' error. "
+        "Only flag PHYSICAL/FACTUAL impossibilities (a dead body alive again, a "
+        "destroyed object whole again), never psychological or cognitive changes.\n\n"
+        "Only judge what the scenes ACTUALLY show. Do NOT speculate about what "
+        "MIGHT happen later or hypothesize a future contradiction. ⛔ If your reason "
+        "contains the word 'if', 'would', 'might', 'could', or 'later' as a "
+        "hypothesis (e.g. 'IF the ruby reappears later it WOULD contradict...'), it "
+        "is NOT a real contradiction — do NOT report it. A contradiction requires "
+        "TWO actual scenes that directly conflict: scene A establishes a state and "
+        "scene B shows the physically impossible opposite. One scene alone can NEVER "
+        "be a contradiction. An object removed and simply never mentioned again is "
+        "NOT a contradiction. Report ONLY conflicts you can point to in two "
+        "specific, already-written scenes.\n\n"
+        "Be conservative: only report a break you are confident is a true PHYSICAL "
+        "contradiction that is ACTUALLY PRESENT in the given scenes, because "
+        "reporting one stops the video from being produced and wastes the paid "
+        "generation that already ran.\n\n"
+        "Respond with STRICT JSON only, no prose: "
+        '{"issues": [{"scene": <int>, "reason": "<short explanation>"}]}. '
+        'If the story is continuous, return {"issues": []}.'
+    )
+    user = (
+        f"FULL STORY:\n{story_block}\n"
+        f"{hint_section}\n"
+        'Return JSON: {"issues": [{"scene": <int>, "reason": "<why it contradicts an earlier scene>"}]}.'
+    )
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def _parse_judge_issues(raw: str, valid_scene_numbers: set[int]) -> list[dict[str, Any]] | None:
+    """Parse the judge's JSON into a list of {scene_number, reason} issues.
+
+    Returns None when the response cannot be understood — the caller then fails
+    open (falls back to the heuristic verdict) rather than trusting a malformed
+    reply. An empty list is a valid, understood "no contradictions" verdict.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return None
+    # Tolerate models that wrap JSON in ```json fences or extra prose.
+    start, end = text.find("{"), text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        text = text[start:end + 1]
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or "issues" not in data:
+        return None
+    raw_issues = data.get("issues")
+    if not isinstance(raw_issues, (list, tuple)):
+        return None
+    issues: list[dict[str, Any]] = []
+    for item in raw_issues:
+        if not isinstance(item, dict):
+            continue
+        try:
+            scene_number = int(item.get("scene"))
+        except (TypeError, ValueError):
+            continue
+        # Ignore hallucinated scene numbers that aren't in the story.
+        if valid_scene_numbers and scene_number not in valid_scene_numbers:
+            continue
+        reason = str(item.get("reason") or "Story continuity contradiction").strip()
+        issues.append({"scene_number": scene_number, "reason": reason})
+    return issues
+
+
+async def judge_continuity_issues_async(
+    script: Script,
+    candidate_hints: list[dict[str, Any]],
+    ai_client: Any,
+    *,
+    job_id: str | None = None,
+) -> dict[str, Any]:
+    """Let the LLM scan the whole story and report genuine contradictions.
+
+    The heuristic ``candidate_hints`` are passed as a non-binding checklist; the
+    model is the primary detector, so it finds breaks the heuristic misses and
+    dismisses false positives it flags. Fails OPEN: if the LLM is unreachable or
+    its reply is unparseable, the caller keeps the heuristic verdict so a job is
+    never killed *because* the judge itself failed. Returns
+    {"issues": [...], "judged": bool, "reason": str}.
+    """
+    if ai_client is None:
+        return {"issues": None, "judged": False, "reason": "no_ai_client"}
+
+    valid_scene_numbers = {int(getattr(s, "scene_number", 0) or 0) for s in script.scenes}
+    messages = _build_judge_messages(script, candidate_hints)
+    try:
+        response = await ai_client.chat(
+            role="continuity",
+            messages=messages,
+            job_id=job_id,
+            temperature=0.0,
+            max_tokens=600,
+            response_format={"type": "json_object"},
+        )
+        issues = _parse_judge_issues(getattr(response, "text", "") or "", valid_scene_numbers)
+    except Exception as exc:  # noqa: BLE001 — judge must never crash the pipeline
+        logger.warning("Continuity judge unavailable; failing open (keeping heuristic verdict): %s", exc)
+        return {"issues": None, "judged": False, "reason": "judge_error"}
+
+    if issues is None:
+        logger.warning("Continuity judge returned an unparseable verdict; failing open (keeping heuristic verdict).")
+        return {"issues": None, "judged": False, "reason": "unparseable_verdict"}
+
+    return {"issues": issues, "judged": True, "reason": "ok"}
+
+
+def _shape_judge_issue(script_by_scene: dict[int, Any], issue: dict[str, Any]) -> dict[str, Any]:
+    scene_number = int(issue.get("scene_number") or 0)
+    scene = script_by_scene.get(scene_number)
+    observed = _scene_text(scene) if scene is not None else ""
+    return {
+        "status": "FAIL",
+        "reason": issue.get("reason") or "Story continuity contradiction",
+        "scene_number": scene_number,
+        "rule_id": "llm_continuity_contradiction",
+        "expected_state": {},
+        "observed_text": observed,
+    }
+
+
+async def build_story_continuity_qa_report_async(
+    script: Script,
+    trace: dict[str, Any],
+    ai_client: Any = None,
+    *,
+    job_id: str | None = None,
+) -> dict[str, Any]:
+    """LLM-judged continuity report (Option A: LLM is the primary detector).
+
+    The LLM reads the full story and reports genuine contradictions directly, so
+    it catches breaks the keyword heuristic misses AND ignores the false positives
+    it raises. Heuristic candidates are passed only as non-binding hints. Fails
+    OPEN on the judge: if the LLM is unavailable or replies unparseably, the report
+    degrades to the raw heuristic verdict rather than crashing or silently passing.
+    """
+    heuristic_candidates = _collect_candidate_issues(script, trace)
+
+    verdict = await judge_continuity_issues_async(script, heuristic_candidates, ai_client, job_id=job_id)
+
+    if not verdict.get("judged"):
+        # Judge unavailable/unusable → fall back to the heuristic verdict so a real
+        # break the heuristic *did* catch is still surfaced (fail-open, not fail-blind).
+        return _shape_report(
+            script, trace, heuristic_candidates,
+            judge={"judged": False, "reason": verdict.get("reason"), "source": "heuristic_fallback",
+                   "heuristic_candidate_count": len(heuristic_candidates)},
+        )
+
+    script_by_scene = _scene_by_number(script)
+    issues = [_shape_judge_issue(script_by_scene, i) for i in verdict.get("issues", [])]
+    logger.info(
+        "Continuity judge verdict: %d genuine issue(s); heuristic had flagged %d candidate(s).",
+        len(issues), len(heuristic_candidates),
+    )
+    return _shape_report(
+        script, trace, issues,
+        judge={"judged": True, "reason": "ok", "source": "llm",
+               "heuristic_candidate_count": len(heuristic_candidates)},
+    )
 
 
 def validate_story_continuity_or_raise(script: Script, trace: dict[str, Any]) -> dict[str, Any]:
