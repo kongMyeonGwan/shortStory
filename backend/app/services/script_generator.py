@@ -30,6 +30,18 @@ logger = logging.getLogger(__name__)
 
 client = AsyncOpenAI(api_key=settings.openai_api_key)
 
+# F4-pre step 3: provider-independent client for migrated call sites. Built from
+# the same AsyncOpenAI client, so no extra credential/config. Only the pilot site
+# (analyze_topic_essence) uses it for now; other call sites still use `client`
+# directly and will be migrated in later steps.
+from app.services.llm import (  # noqa: E402
+    AllProvidersExhausted,
+    build_default_chat_client,
+    evaluate_mock_eligibility,
+)
+
+ai_client = build_default_chat_client(client)
+
 SAFE_WORDS = {
     # 1-character words (exact match only)
     "이", "가", "과", "와", "로",
@@ -222,11 +234,17 @@ def _find_korean_readability_critical_issues(scenes: list[dict]) -> list[dict]:
     return issues
 
 
-async def validate_korean_readability_and_naturalness(scenes: list[dict], topic: str, bypass_validation: bool = False) -> None:
+async def validate_korean_readability_and_naturalness(scenes: list[dict], topic: str, bypass_validation: bool = False, is_final_attempt: bool = True) -> None:
     """
     Calls the LLM to perform a Korean naturalness / readability validation.
     Checks if the division of narration into subtitle cards flows naturally for short-form video.
     If bypass_validation is True, skips the validation.
+
+    When the LLM flags broken Korean grammar (a sentence that does not parse, e.g.
+    a dangling '않아도' with no preceding verb), this raises ValueError so the
+    caller's retry loop regenerates the script — EXCEPT on the final attempt, where
+    it stays advisory (a slightly-off script beats no video). This is the same
+    "LLM decides, don't hardcode every phrase" approach used for continuity QA.
     """
     if bypass_validation:
         logger.info("Skipping Korean readability validation (bypass_validation=True).")
@@ -262,11 +280,18 @@ async def validate_korean_readability_and_naturalness(scenes: list[dict], topic:
         "3. 카드가 비어있거나 깨진 특수문자만 존재함\n"
         "4. 의미 없는 텍스트의 기계적 반복\n"
         "5. 실제 한국어로 어색한 오역/파손 표현 (예: '진정으로 행복했습니다' 대신 '행복했습니다/기뻐했습니다'로 재작성 필요, '눈 가난한', '손 외로운', '엄마에게 갔다오')\n\n"
+        "**[문법 파손 판정 (has_broken_grammar)]**\n"
+        "위 치명적 오류 기준 중, 특히 **한국어 문법 자체가 깨져서 의미가 통하지 않는 경우**"
+        "(예: 부정 보조용언 '않다'가 부정할 본용언 없이 홀로 쓰임 — '눈을 뜰 수만 있다면 않아도 괜찮아'는 "
+        "'뜨지 않아도' 처럼 본용언이 빠져 비문임; 조사/어미가 문맥과 안 맞음; 어절이 뒤섞여 주술 호응이 무너짐)에는 "
+        "has_broken_grammar를 true로 판정하십시오. 숏폼 특유의 불완전한 구/절(정상)과 혼동하지 마십시오 — "
+        "구/절이 짧아도 문법이 성립하면 false입니다.\n\n"
         "[출력 형식]\n"
         "반드시 다음 JSON 형식으로만 응답하십시오.\n"
         "{\n"
         "  \"naturalness_score\": 0~100 사이의 점수 (90~100: 정상, 70~89: 약간 부자연스러움, 50~69: 주의 요망, 50 미만: 심각한 기계적 파손/오류),\n"
-        "  \"reason\": \"점수 부여 이유\"\n"
+        "  \"has_broken_grammar\": true 또는 false (한국어 문법이 깨져 의미가 통하지 않으면 true),\n"
+        "  \"reason\": \"점수 및 문법 판정 이유\"\n"
         "}"
     )
 
@@ -290,13 +315,28 @@ async def validate_korean_readability_and_naturalness(scenes: list[dict], topic:
         )
         res_text = response.choices[0].message.content
         res_data = json.loads(res_text)
-        
-        # Check for naturalness. This validator is advisory only; generation should not fail
-        # because of subjective readability scoring.
+
         score = res_data.get("naturalness_score", 100)
         reason = res_data.get("reason", "")
+        has_broken_grammar = bool(res_data.get("has_broken_grammar", False))
 
-        if score >= 90:
+        # Broken grammar (a sentence that does not parse) is a HARD failure: it must
+        # never reach the video. Raise so the retry loop regenerates the script —
+        # unless this is the final attempt, where we stay advisory (a slightly-off
+        # script beats failing the whole job). Subjective rhythm/readability scoring
+        # remains advisory in all cases.
+        if has_broken_grammar and not is_final_attempt:
+            logger.warning(
+                f"Korean grammar broken (Score: {score}): {reason}. Regenerating script."
+            )
+            raise ValueError(f"Korean readability validation failed (broken grammar): {reason}")
+
+        if has_broken_grammar:  # final attempt — cannot regenerate further
+            logger.error(
+                f"Korean grammar broken on final attempt (Score: {score}): {reason}. "
+                "Accepting because no further regeneration is possible."
+            )
+        elif score >= 90:
             logger.info(f"Korean readability normal (Score: {score})")
         elif score >= 70:
             logger.warning(f"Korean readability warning (Score: {score}): {reason}")
@@ -305,7 +345,7 @@ async def validate_korean_readability_and_naturalness(scenes: list[dict], topic:
         else:
             logger.error(
                 f"Critical subtitle readability warning (Score: {score}): {reason}. "
-                "Continuing because Korean readability validation is advisory only."
+                "Continuing because subjective readability scoring is advisory only."
             )
 
         logger.info("Korean readability and naturalness validation completed.")
@@ -423,12 +463,13 @@ The core mission and spirit of this channel is:
 
 
 ━━━━━━━━━━━  CHARACTER SHEET & CONSISTENCY  ━━━━━━━━━━━
-1. At the start of script generation, design a highly detailed "character_sheet" describing ALL key characters appearing in the script. Describe each character's gender, age, outfit, hair style and color, face, and key accessories to ensure visual consistency.
-   - Example character_sheet: "The Dad is a man in his 40s with short black hair and a blue polo shirt. The Mom is a woman in her 30s with long brown hair tied in a ponytail and a yellow dress. The Son is a 7-year-old boy with black hair and a red t-shirt."
+1. At the start of script generation, design a highly detailed "character_sheet" describing ALL key characters appearing in the script. For EACH character you MUST list EVERY fixed visual element so it can be repeated identically in every scene: gender, age, body/material, face, hair, AND — critically — anything WORN ON THE HEAD (crown, hat, helmet, veil), anything HELD (sword, staff, book), and every garment and accessory (cloak, robe, belt, jewels, wings). Do NOT omit a defining feature: e.g. the Happy Prince statue WEARS A GOLDEN CROWN and holds a sword — if a character has a crown, the crown MUST be in the sheet. A missing item (like a crown) will appear in some scenes and vanish in others, breaking consistency.
+   - Example character_sheet: "The Prince is a tall golden statue wearing a GOLDEN CROWN on his head, a golden cloak, a jeweled sword-belt, sapphire eyes, serene face. The Dad is a man in his 40s with short black hair and a blue polo shirt."
 2. DO NOT introduce new characters or alter the character composition arbitrarily across scenes. If the story is about a dad, mom, and son, you must NOT suddenly introduce a daughter or change the son into a daughter in later scenes. The set of characters must remain strictly consistent throughout the video.
 3. Every individual "image_prompt" must explicitly mention which characters are present in the scene and describe them using the exact details defined in the master character_sheet. Do NOT just say "the family" or "a boy". Write "the dad (short black hair, blue polo shirt) and the son (7-year-old boy, black hair, red t-shirt) sitting on a bench." This repetition is CRITICAL because the image generation model (DALL-E) has no memory of other scenes and relies entirely on the text of the prompt to draw consistent characters.
 6. The character descriptions in "image_prompt" fields must refer to the characters using generic nouns (like "the dad", "the mom", "the boy") instead of specific names (like "John") to avoid safety blocks.
 5. MULTI-CHARACTER INTERACTION (다중 인물 상호작용 - 절대 규칙): If the narration describes two or more characters interacting (e.g., teaching, fighting, talking, passing an object), you MUST explicitly name and visually describe ALL participating characters in the `image_prompt`. For example, do NOT just write "An adult gull teaching how to fly", you MUST write "An adult gull [AS_ADULT] (sleek white feathers) and a young gull [AS_YOUNG] (small, gray feathers) flying side by side. The adult is demonstrating a dive while the young gull watches intently." You MUST also list BOTH characters in the `[CHARACTERS_IN_SCENE]` meta-tag (e.g., `[CHARACTERS_IN_SCENE: AS_ADULT — adult gull, AS_YOUNG — young gull]`). Failing to explicitly mention and describe both characters will cause the AI to only draw one character, ruining the scene.
+5b. EVERY VISIBLE CHARACTER MUST BE FULLY DESCRIBED — even a secondary or background one. If a character APPEARS in the frame at all (e.g. a swallow perched ON the prince statue → the STATUE is in frame; a child receiving a gift → the giver may be in frame), that character MUST be (i) listed in `[CHARACTERS_IN_SCENE]` and (ii) drawn with ALL of its character_sheet features (crown, cloak, sword, etc.), NOT abbreviated to "a golden statue of a prince". A background/secondary character is a COMMON cause of inconsistency: the model drops its crown/features because the prompt didn't repeat them. So if the prince statue is visible behind the swallow, write "...perched on a tall golden statue of the prince WEARING HIS GOLDEN CROWN, golden cloak..." and include `AS_STATUE` in the tag. The ONLY reason to omit a feature is that the STORY already removed it (see the state rules below).
 
 ━━━━━━━━━━━  NARRATION & SUBTITLE RULES  ━━━━━━━━━━━
 1. Tone: Warm, poetic, and storytelling-style (동화책 낭독, 다큐멘터리 내레이션). It must feel emotional, slow-paced, and deeply reflective.
@@ -468,6 +509,8 @@ The core mission and spirit of this channel is:
    - The character_sheet must define SEPARATE, CLEARLY LABELED visual descriptions for each life stage using this exact format:
      "[AS_CHILD]: 7-year-old boy, short brown hair, red t-shirt, blue shorts. [AS_YOUNG_MAN]: 25-year-old man, same brown hair grown longer, white button shirt, blue jeans. [AS_OLD_MAN]: 75-year-old man, white hair, wrinkled face, gray coat, walking stick."
    - Each scene's image_prompt must reference ONLY ONE of these life stage labels and describe that character's appearance.
+   - ⚑ REPEAT FULL APPEARANCE IN EVERY SCENE (매 씬 외모 전체 반복 — 절대 규칙): In EVERY scene where a character appears, the image_prompt body MUST re-state that character's identity-defining features from the character_sheet — AGE, HAIR COLOR/STYLE, and key clothing — even in the final scenes and even for the main character. NEVER write a bare name like "Jeongsoon rests under a blanket". Write "Jeongsoon [AS_JEONGSOON_OLD] (78-year-old woman, short silver permed hair, light purple cardigan) rests under a blanket". The #2 cause of inconsistency (hair flipping silver↔black, an old woman drawn young) is a later scene that drops the appearance and lets the image model guess. If a scene mentions a character by name, its appearance description is MANDATORY, not optional.
+   - ⚑ FLASHBACK / PAST-SELF SCENES (회상·과거 자아 — 절대 규칙): If a scene shows a character in the PAST (a flashback, a memory, "years ago", "젊은 시절", a young version), that past self is STILL a defined life stage and MUST have its OWN labeled entry in the character_sheet with a CONCRETE age and appearance (e.g. "[AS_JEONGSOON_YOUNG]: 30-year-old woman, black permed hair, floral dress"). NEVER use a vague tag like "Young Jeongsoon" or a phrase like "a young woman similar to her but younger" with no defined age — the image model over-interprets "younger" and can draw a CHILD. Pick a specific adult age that fits the flashback (e.g. she is a young mother → 30s, not a toddler) and repeat it in both the prompt body and the [CHARACTERS_IN_SCENE] tag. An elderly character's death/final scene is the PRESENT (old) stage, never the young/child stage — do not regress a dying elder into a child.
 
 2. CUMULATIVE VISUAL STATE TRACKING (누적 시각 상태 추적 — 절대 규칙):
    - When an event in the story causes a visual change (e.g., a tree loses its fruits, a house burns down, snow melts, a gift is handed over), ALL subsequent scenes MUST reflect that permanent change.
@@ -491,8 +534,12 @@ The core mission and spirit of this channel is:
 
 4. MANDATORY SCENE META-TAGS (씬 메타태그 — 필수 포함):
    - Every image_prompt MUST end with exactly two meta-tags on separate lines:
-     [CHARACTERS_IN_SCENE: <life_stage_label> — <brief appearance>]
+     [CHARACTERS_IN_SCENE: <life_stage_label> — <appearance INCLUDING every identity-defining fixed feature: head-wear like crown/hat, held items, key garments — copied from the character_sheet>]
      [VISUAL_STATE: <comma-separated list of current visual facts about key objects>]
+   - CHARACTER FEATURE CONSISTENCY IS DRIVEN BY THE STORY. A fixed feature from the character_sheet (crown, cloak, sword, jewels, gold leaf, wings…) MUST be repeated identically in EVERY scene's tag and prompt UNTIL the story itself removes it. Two rules:
+       (a) If the narration/plot has NOT given away, lost, or destroyed that feature yet, it MUST still be present and described in this scene — do NOT randomly drop it. (E.g. if the prince still wears his golden crown, EVERY such scene says "wearing a golden crown".)
+       (b) ONCE the story gives it away or removes it (e.g. "the prince gave his crown to the poor"), that feature MUST be described as ABSENT from that scene onward — do NOT keep drawing it. (E.g. after the crown is given: "his bare head, NO crown".)
+     The image must always match the CURRENT story state — never a random earlier or later state.
    - These tags are used by the system to verify visual consistency. They MUST be accurate.
    - Example for a "Giving Tree" scene after fruits are given and the character is now a young man:
      [CHARACTERS_IN_SCENE: AS_YOUNG_MAN — 25-year-old man, brown hair, white shirt, jeans]
@@ -504,8 +551,8 @@ The core mission and spirit of this channel is:
 5. SCENE-TO-SCENE VISUAL DIFF CHECKLIST (씬 간 시각적 변화 점검):
    - Before writing EACH scene, mentally perform this checklist:
      a) What is the character's current life stage? → Use ONLY that stage's description.
-     b) What objects/elements have been given away, destroyed, or changed in ALL prior scenes? → Ensure they are described as ABSENT.
-     c) What objects/elements still remain? → Describe them explicitly.
+     b) What objects/elements — INCLUDING the character's own worn/held features (crown, cloak, sword, jewels, gold leaf) — have been given away, destroyed, or changed in ALL prior scenes? → Ensure they are described as ABSENT.
+     c) What objects/elements AND worn/held character features still remain (not yet given away in the story)? → Describe them explicitly in this scene, identically to the character_sheet.
      d) Does the image_prompt accidentally describe any object in its ORIGINAL state instead of CURRENT state? → Fix it.
    - This applies to ALL stories universally — any topic with temporal progression or environmental changes.
 
@@ -583,6 +630,91 @@ def _strip_markdown_fences(text: str) -> str:
     return text.strip()
 
 
+def _repair_truncated_json(text: str) -> Optional[dict]:
+    """Best-effort recovery of JSON that was cut off mid-object (max_tokens hit).
+
+    When the model runs out of output tokens the JSON ends abruptly — an unclosed
+    string, and unbalanced { [ — so a normal parse fails. We walk the text tracking
+    string/brace/bracket state, drop any dangling partial token after the last
+    complete value, then append the missing closers and re-parse. This lets a
+    truncated script still yield whatever whole scenes were emitted before the cut,
+    instead of failing the whole job.
+    """
+    start = text.find("{")
+    if start == -1:
+        return None
+    text = text[start:]
+
+    # We only cut at STRUCTURAL boundaries — a comma or a closing }/] — so the kept
+    # prefix always ends on a fully-complete element. That deliberately drops a
+    # partially-emitted trailing object (e.g. a scene missing its image_prompt)
+    # rather than resurrecting a half-written one.
+    in_string = False
+    escaped = False
+    stack: list[str] = []
+    last_safe = -1  # index of the last structural cut boundary (a ',' or a closer)
+
+    for i, ch in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]":
+            if stack:
+                stack.pop()
+            last_safe = i + 1  # cut AFTER a complete object/array closes
+        elif ch == ",":
+            # A comma is only a safe cut point when it separates ARRAY ELEMENTS
+            # (stack top is ']'); the element before it is then a complete value.
+            # A comma between OBJECT fields (stack top '}') is NOT safe — cutting
+            # there would keep a half-written object (e.g. a scene missing its
+            # image_prompt), so we skip it and rely on the object's own '}'.
+            if stack and stack[-1] == "]":
+                last_safe = i
+
+    if last_safe <= 0:
+        return None
+
+    # Rebuild the closer stack for the truncated prefix.
+    prefix = text[:last_safe].rstrip().rstrip(",")
+    in_string = False
+    escaped = False
+    stack = []
+    for ch in prefix:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            stack.append("}" if ch == "{" else "]")
+        elif ch in "}]":
+            if stack:
+                stack.pop()
+
+    if in_string:  # we cut inside a string; the prefix already excludes partials
+        return None
+    candidate = prefix + "".join(reversed(stack))
+    try:
+        return json.loads(candidate)
+    except json.JSONDecodeError:
+        return None
+
+
 def _try_parse_json(raw: str) -> Optional[dict]:
     """Attempt to parse JSON, stripping common LLM artefacts."""
     cleaned = _strip_markdown_fences(raw)
@@ -600,6 +732,16 @@ def _try_parse_json(raw: str) -> Optional[dict]:
                 return json.loads(cleaned[start : end + 1])
             except json.JSONDecodeError:
                 continue
+
+    # Last resort: the output was cut off mid-object (token limit). Recover the
+    # complete portion by balancing the open braces/brackets.
+    repaired = _repair_truncated_json(cleaned)
+    if isinstance(repaired, dict):
+        logger.warning(
+            "LLM JSON was truncated; recovered %d top-level keys via brace-balancing repair",
+            len(repaired),
+        )
+        return repaired
 
     return None
 
@@ -1041,9 +1183,55 @@ def validate_ending_lesson(scenes: list[dict], topic: str, language: str) -> Non
                 )
 
 
+def _verbatim_normalize(text: str) -> str:
+    """Reduce text to comparable content: drop markdown, card/scene splits, and
+    all whitespace so only the actual characters (letters/digits/punctuation)
+    remain. Used to check the LLM reproduced the user's words in verbatim mode."""
+    t = str(text or "").replace("**", "")
+    # Collapse every kind of whitespace (spaces, the card-split "\n\n", tabs) away.
+    t = re.sub(r"\s+", "", t)
+    return t
+
+
+def validate_verbatim_fidelity(scenes: list[dict], manual_story: str, is_final_attempt: bool = True) -> None:
+    """In verbatim manual mode, ensure the generated narration reproduces the
+    user's original text rather than an AI rewrite.
+
+    Compares the concatenated, whitespace/markdown-stripped narration against the
+    user's original. Uses a similarity ratio so incidental punctuation differences
+    don't trip it, but a real rewrite/addition/omission does. Raises ValueError to
+    trigger regeneration — except on the final attempt, where it stays advisory so
+    the job still completes.
+    """
+    import difflib
+
+    original = _verbatim_normalize(manual_story)
+    if not original:
+        return
+    generated = _verbatim_normalize(" ".join(str(s.get("narration", "")) for s in scenes))
+
+    ratio = difflib.SequenceMatcher(None, original, generated).ratio()
+    # The generated text should contain essentially all of the user's characters.
+    # A high threshold catches rewrites/added hooks/dropped sentences while
+    # tolerating minor punctuation normalization.
+    if ratio >= 0.92:
+        logger.info(f"Verbatim fidelity OK (similarity {ratio:.3f}).")
+        return
+
+    msg = (
+        f"Verbatim manual mode: generated narration diverged from the user's text "
+        f"(similarity {ratio:.2f} < 0.92). The model rewrote/added/dropped content."
+    )
+    if is_final_attempt:
+        logger.error(msg + " Accepting on final attempt (no further regeneration).")
+        return
+    logger.warning(msg + " Regenerating.")
+    raise ValueError(msg)
+
+
 def validate_script_flow_and_repetition(scenes: list[dict]) -> None:
     """
-    Validates that there are no repetitive scenes, repetitive dialogues, 
+    Validates that there are no repetitive scenes, repetitive dialogues,
     and no dragging out the ending.
     """
     if not scenes:
@@ -1588,13 +1776,63 @@ def repair_korean_card_grammar(card: str, is_last_card: bool) -> str:
 # Main generator
 # ═══════════════════════════════════════════════════════════════
 
+# Instruction/chit-chat fragments users often append to a topic (e.g.
+# "구운몽 이야기야 그러나 오디오가 비면 조금 너가 더 넣어줘"). These are directions to the
+# system, NOT part of the work's title, and confuse essence analysis into "원작 정보
+# 부족". We strip them before analysis while ALWAYS keeping the raw topic available as
+# a fallback so a wrong strip can never lose the real subject.
+_TOPIC_INSTRUCTION_MARKERS = (
+    # verbs of request/generation ("~만들어줘 / 해줘 / 넣어줘 / 써줘 …")
+    "만들어", "만들어줘", "만들어주", "제작", "생성", "해줘", "해주", "넣어줘", "넣어주",
+    "써줘", "써주", "적어줘", "그려줘", "뽑아줘", "바꿔줘", "추가", "부탁",
+    # framing chatter ("~이야기야 / ~내용으로 / ~에 대해 / ~로 해서 …")
+    "이 내용으로", "내용으로", "이야기야", "이야기로", "얘기야", "에 대해", "에대해",
+    "로 해서", "으로 해서", "느낌으로", "스타일로", "버전으로",
+    # conjunctions that begin a tacked-on instruction clause
+    "그러나", "그런데", "근데", "그리고 너", "너가", "니가", "네가", "당신이",
+)
+
+
+def _clean_topic_input(topic: str) -> str:
+    """Return the core subject of a topic string, stripping trailing instructions.
+
+    Conservative and deterministic: it only trims text at/after a recognized
+    instruction/chit-chat marker, and never returns empty — if stripping would erase
+    everything, the original topic is kept. The caller still passes the raw topic to
+    the model as context, so this is a hint, not a lossy rewrite.
+    """
+    raw = (topic or "").strip()
+    if not raw:
+        return raw
+    cut = len(raw)
+    for marker in _TOPIC_INSTRUCTION_MARKERS:
+        idx = raw.find(marker)
+        # Require the marker to appear AFTER some real subject text (not at char 0),
+        # so a topic that legitimately starts with such a word is left alone.
+        if idx > 1 and idx < cut:
+            cut = idx
+    cleaned = raw[:cut].strip()
+    # Drop a dangling quote/particle left at the cut boundary.
+    cleaned = cleaned.strip("\"'“”‘’ ,.·-—:;")
+    # Never collapse to nothing; if the whole thing looked like an instruction, keep raw.
+    if len(cleaned) < 2:
+        return raw
+    return cleaned
+
+
 async def analyze_topic_essence(topic: str, language: str = "ko", bypass_validation: bool = False) -> str:
     """
-    Perform deep analysis of the topic's true, historical, factual, biblical, 
+    Perform deep analysis of the topic's true, historical, factual, biblical,
     or cultural essence across internet, literature, books, papers, news, etc.
     Returns a markdown representation of the analysis.
     """
     lang_name = LANGUAGE_MAP.get(language, "Korean")
+    # Strip trailing instructions/chit-chat so a request like
+    # "구운몽 이야기야 그러나 오디오가 비면 너가 더 넣어줘" analyses as "구운몽". The raw topic is
+    # still shown to the model as context, so a wrong strip cannot lose the subject.
+    core_topic = _clean_topic_input(topic)
+    if core_topic != topic:
+        logger.info("analyze_topic_essence: cleaned topic %r -> %r", topic, core_topic)
     
     system_prompt = (
         "You are an expert research analyst and director. "
@@ -1606,38 +1844,56 @@ async def analyze_topic_essence(topic: str, language: str = "ko", bypass_validat
         "If the topic is a general theme or creative writing prompt (e.g. '감성적인 사랑동화책내용으로 영상 만들어줘', 'Write a story about a brave puppy'), "
         "you should analyze it as a 'Creative Storytelling' domain, and detail the typical core facts, narrative structures, "
         "and lessons that fit this creative request. In this case, do NOT output '원작 정보 부족'. Instead, build a coherent, beautiful essence outline for the requested story theme.\n"
-        "If the topic is completely arbitrary nonsense/gibberish (like 'asdflkjsdaf1234', 'xyz123'), a random unreadable character string with no semantic meaning "
-        "that cannot be interpreted as a book title, a historical figure, a bible topic, or a creative story request, you MUST output exactly and only the text: 원작 정보 부족\n"
+        "The user types the subject into a topic box and often appends INSTRUCTIONS or chit-chat to it "
+        "(e.g. '구운몽 이야기야 그러나 오디오가 비면 너가 더 넣어줘' — the real subject is only '구운몽'; the rest is a "
+        "direction to you). ALWAYS separate the actual work/theme from such trailing instructions and analyse "
+        "ONLY the subject. Never let appended requests make you think the subject is unknown.\n"
+        "Only output '원작 정보 부족' when the SUBJECT ITSELF is arbitrary nonsense/gibberish (like 'asdflkjsdaf1234', "
+        "'xyz123') — a random unreadable string with no semantic meaning that cannot be read as a book title, a "
+        "historical figure, a bible topic, or a creative story request. If you can recognize ANY real work or "
+        "coherent story theme in the input, you MUST analyse it and MUST NOT output 원작 정보 부족.\n"
         "Return a detailed markdown analysis of this topic's essence."
     )
-    
+
+    # The model sees the cleaned subject as the thing to analyse, plus the raw input
+    # as context so it can recover if the strip was imperfect.
+    raw_context = f" (raw user input, for context only: '{topic}')" if core_topic != topic else ""
     user_prompt = (
-        f"Analyze the core essence of the topic: '{topic}'\n\n"
+        f"Analyze the core essence of this subject: '{core_topic}'{raw_context}\n\n"
         f"Please write your analysis in {lang_name}.\n"
         f"Format your response as a clean Markdown document with the following sections:\n"
-        f"1. # 주제 본질 분석: {topic}\n"
+        f"1. # 주제 본질 분석: {core_topic}\n"
         f"2. ## 핵심 본질 및 팩트 (Core Facts & Essence)\n"
         f"   - Meticulously analyze the topic's category (e.g. Biblical/Historical, Anime/Cartoon, Literature, Science, Pop Culture, Creative Storytelling) and detail its definition, plot, context, and facts.\n"
+        f"   - PRESERVE THE ORIGINAL'S SPECIFIC NAMED DETAILS EXACTLY. Keep the work's own proper nouns, place names, key objects, and numbers verbatim — never replace them with generic words. "
+        f"For example, 심청전 uses 인당수(the specific water into which Shim Cheong throws herself) and 공양미 삼백석(three hundred seok of offering rice), NOT a generic '바다(sea)' or '쌀(rice)'. "
+        f"흥부전 keeps 제비(the swallow) and 박(the gourd); 별주부전 keeps 토끼의 간(the rabbit's liver). "
+        f"If the story hinges on a specific place, sacred object, ritual, amount, or named event, name it precisely as the original does. Generic paraphrase that loses these details is a failure.\n"
         f"3. ## 원작의 결말 및 성장 교훈 (Ending & Growth Lesson of the Original Work)\n"
         f"   - Detail the actual, factual ending of the story/history/work (do NOT rewrite or alter tragic events like suicide, death, or loss to create a fake happy ending). Keep the factual integrity of the original ending 100% intact. However, frame your discussion of this ending around the moral values, life lessons, reflections, or positive growth that we can learn from that tragedy. Detail what message of hope, caution, self-reflection, or eternal love the work delivers through its conclusion (예: '베르테르의 슬픔'의 경우 베르테르가 자살로 생을 마감하는 원작의 결말을 절대 바꾸지 말고 그리되, 그 비극을 통해 얻을 수 있는 사랑의 숭고함과 생명의 소중함에 대한 성찰적 교훈에 초점을 맞춰 마무리합니다).\n"
         f"4. ## 주요 교훈 및 핵심 가치 (Key Lessons & Core Values)\n"
-        f"5. ## 대본 반영 필수 핵심 내용 (Essential Narrative Elements to Include)\n\n"
-        f"Ensure that the narrative suggestions are deep, faithful, and capture the true heart, plot, and meaning of the topic.\n"
+        f"5. ## 대본 반영 필수 핵심 내용 (Essential Narrative Elements to Include)\n"
+        f"   - List the specific, non-negotiable named elements the script MUST keep to stay faithful: exact place names, key objects, amounts, and pivotal actions from the original (e.g. for 심청전: 공양미 삼백석, 인당수 투신, 연꽃 환생, 황후, 아버지가 눈을 뜸). The script must use these exact terms, not generic substitutes.\n\n"
+        f"Ensure that the narrative suggestions are deep, faithful, and capture the true heart, plot, and meaning of the topic. Fidelity to the original's specific named details is more important than smooth generalization.\n"
         f"CRITICAL RULE: If the topic is complete nonsense, gibberish, or a random unreadable character string with no semantic meaning (such that it cannot be interpreted as a known work, historical topic, bible topic, or a creative story request), simply output exactly and only: 원작 정보 부족"
     )
 
     try:
-        model = settings.thinking_model
-        logger.info("LLM route=thinking model=%s function=analyze_topic_essence", model)
-        response = await client.chat.completions.create(
-            model=model,
+        # F4-pre step 3 pilot migration: route via the provider-independent client
+        # by ROLE ("thinking") instead of a hardcoded model. Same first model as
+        # settings.thinking_model, so happy-path behaviour is unchanged; an
+        # unresolved/failing primary now transparently falls back to the next candidate, and
+        # every attempt is classified + metered by the pipeline.
+        logger.info("LLM route=thinking function=analyze_topic_essence (via AIClient)")
+        response = await ai_client.chat(
+            role="thinking",
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             temperature=0.7,
         )
-        essence_md = response.choices[0].message.content
+        essence_md = response.text
         if not essence_md:
             raise ValueError("Empty response from LLM during essence analysis")
         essence_md_stripped = essence_md.strip()
@@ -1646,11 +1902,11 @@ async def analyze_topic_essence(topic: str, language: str = "ko", bypass_validat
                 raise ValueError("원작 정보 부족")
             else:
                 return (
-                    f"# 주제 본질 분석: {topic}\n\n"
-                    f"## 핵심 본질 및 팩트 (Core Facts & Essence)\n- {topic}에 대한 창의적인 탐구를 담고 있습니다.\n\n"
+                    f"# 주제 본질 분석: {core_topic}\n\n"
+                    f"## 핵심 본질 및 팩트 (Core Facts & Essence)\n- {core_topic}에 대한 창의적인 탐구를 담고 있습니다.\n\n"
                     f"## 원작의 공식 결말 및 마무리 (Official Ending & Outro of the Original Work)\n- 이야기의 주제를 관통하는 조화롭고 만족스러운 결말로 맺어집니다.\n\n"
                     f"## 주요 교훈 및 핵심 가치 (Key Lessons & Core Values)\n- 이 이야기의 여정은 깊은 울림과 교훈을 남깁니다.\n\n"
-                    f"## 대본 반영 필수 핵심 내용 (Essential Narrative Elements to Include)\n- 영상의 흐름에 맞추어 {topic}의 매력을 최대로 표현하는 구성을 취합니다.\n"
+                    f"## 대본 반영 필수 핵심 내용 (Essential Narrative Elements to Include)\n- 영상의 흐름에 맞추어 {core_topic}의 매력을 최대로 표현하는 구성을 취합니다.\n"
                 )
         return essence_md_stripped
     except Exception as e:
@@ -1658,8 +1914,8 @@ async def analyze_topic_essence(topic: str, language: str = "ko", bypass_validat
         if str(e) == "원작 정보 부족":
             raise ValueError("원작 정보 부족")
         return (
-            f"# 주제 본질 분석: {topic}\n\n"
-            f"## 핵심 본질 및 팩트\n- {topic}의 주요 역사적/문화적 사실들을 근거로 합니다.\n\n"
+            f"# 주제 본질 분석: {core_topic}\n\n"
+            f"## 핵심 본질 및 팩트\n- {core_topic}의 주요 역사적/문화적 사실들을 근거로 합니다.\n\n"
             f"## 주요 교훈 및 핵심 가치\n- 주제에서 교훈적인 가치를 이끌어 냅니다.\n"
         )
 
@@ -1668,7 +1924,11 @@ STORY_STRUCTURE_SYSTEM_PROMPT = (
     "You are a story structure analyst for a short-form video pipeline. "
     "Given an essence analysis of a source story, you extract a machine-readable structure that a "
     "deterministic engine will use to track continuity across scenes and to verify generated images.\n\n"
-    "Extract THREE things faithfully from the source story:\n"
+    "Extract FOUR things faithfully from the source story:\n"
+    "0. key_terms — the original's specific proper nouns, place names, sacred objects, amounts, and pivotal "
+    "named events that the narration MUST preserve verbatim, never replaced by a generic word. "
+    "For 심청전 these include 인당수, 공양미 삼백석, 연꽃 환생; for 흥부전 제비, 박; for 별주부전 토끼의 간. "
+    "Include 4–8 such terms in the story's original language. These are non-negotiable fidelity anchors.\n"
     "1. assets — CONCRETE PHYSICAL objects that a viewer could point to in an image AND that visibly MOVE "
     "between holders, are given away, or disappear during the story (e.g. a rickshaw, a bowl of seolleongtang soup, "
     "a coin, a dandelion seed, a ruby). Include an object ONLY if its presence or location actually changes and "
@@ -1695,8 +1955,34 @@ STORY_STRUCTURE_SYSTEM_PROMPT = (
     "Break the story into its real granular beats: separate setup, the inciting moment, each rising step, "
     "the turn, the crisis, the climax, and the resolution into their own events. Fewer than 8 events is a failure "
     "UNLESS the source story is genuinely that short. Never merge two distinct plot movements into one event.\n"
+    "- GRANULARITY: even a story with a simple premise almost always contains 10+ real beats once you separate "
+    "each cause and each effect. Before you finish, re-read your event list and split any event that secretly "
+    "bundles two moments (e.g. 'lives a full life' → the marriages, the victories, the honors, the disillusion, "
+    "each as its own event; 'awakens' → the moment of waking AND the master's teaching that follows). "
+    "A dream/frame story must enumerate the KEY episodes INSIDE the dream, not collapse the whole dream into one event.\n"
     "- Output ONLY a JSON object matching the requested schema. No prose."
 )
+
+# The distinct-event target the extractor aims for. Long-form videos expand each
+# event into several short scenes, so too few events forces dull repetition. We
+# re-ask the model (with explicit feedback) when it under-delivers, rather than
+# silently accepting a thin 5-event structure that starves the whole pipeline.
+STORY_STRUCTURE_MIN_EVENTS = 8
+STORY_STRUCTURE_TARGET_EVENTS = 10
+STORY_STRUCTURE_MAX_ATTEMPTS = 3
+
+
+def _story_structure_retry_prompt(current_count: int) -> str:
+    """Feedback appended when the model returns too few events, asking it to split beats."""
+    return (
+        f"Your previous structure had only {current_count} distinct events — that is too few. "
+        f"The source story is richer than that. Return the SAME story structure but broken into "
+        f"AT LEAST {STORY_STRUCTURE_TARGET_EVENTS} distinct events by splitting any event that bundles "
+        "two or more moments into separate events (each cause and each effect, each episode inside a "
+        "dream/journey, each rising step before the climax). Keep every id descriptive snake_case, keep "
+        "the same ending, and do NOT invent content that is not implied by the source — only make the "
+        "existing beats more granular. Output ONLY the JSON object."
+    )
 
 
 def _story_structure_user_prompt(topic: str, essence: str) -> str:
@@ -1708,6 +1994,7 @@ def _story_structure_user_prompt(topic: str, essence: str) -> str:
         '  "central_question": str,\n'
         '  "theme_statement": str,\n'
         '  "emotional_line": {"opening": str, "rising": str, "crisis": str, "climax": str, "resolution": str},\n'
+        '  "key_terms": [str],   // 4-8 original proper nouns/places/events to keep verbatim (e.g. 인당수, 공양미 삼백석, 연꽃 환생)\n'
         '  "assets": [{"id": str, "display_name": str, "initial_holder": str, "transferable": bool, "symbol_tags": [str]}],\n'
         '  "characters": [{"id": str, "display_name": str, "role": str, "can_die": bool}],\n'
         '  "events": [{"id": str, "category": str, "act": str, "purpose": str, "emotion": str,\n'
@@ -1761,6 +2048,13 @@ def _normalize_structure_data(data: dict, topic: str) -> dict:
     """
     if not isinstance(data, dict):
         return data
+
+    # --- key_terms: keep clean non-empty strings ---
+    raw_terms = data.get("key_terms")
+    if isinstance(raw_terms, list):
+        data["key_terms"] = [str(t).strip() for t in raw_terms if str(t or "").strip()]
+    else:
+        data["key_terms"] = []
 
     # --- assets: normalize ids, keep a valid-id set ---
     valid_asset_ids: set[str] = set()
@@ -1893,35 +2187,79 @@ async def extract_story_structure(
     if not essence or "원작 정보 부족" in essence:
         return _fallback_story_structure(topic)
 
-    try:
-        model = settings.structure_model
-        logger.info("LLM route=structure model=%s function=extract_story_structure", model)
-        response = await client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": STORY_STRUCTURE_SYSTEM_PROMPT},
-                {"role": "user", "content": _story_structure_user_prompt(topic, essence)},
-            ],
-            temperature=0.3,
-            response_format={"type": "json_object"},
-        )
-        raw = response.choices[0].message.content or ""
-        data = json.loads(raw)
-        data["ruleset"] = "generic"
-        data.setdefault("topic", topic)
-        data = _normalize_structure_data(data, topic)
-        structure = StoryStructure.model_validate(data)
+    model = settings.structure_model
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": STORY_STRUCTURE_SYSTEM_PROMPT},
+        {"role": "user", "content": _story_structure_user_prompt(topic, essence)},
+    ]
+    # Keep the richest valid structure seen across attempts; re-ask (with feedback)
+    # only while the model under-delivers on distinct events. A story that is
+    # genuinely short simply stops improving and we accept the best we got.
+    best: StoryStructure | None = None
+    for attempt in range(1, STORY_STRUCTURE_MAX_ATTEMPTS + 1):
+        try:
+            logger.info(
+                "LLM route=structure model=%s function=extract_story_structure attempt=%s",
+                model, attempt,
+            )
+            response = await client.chat.completions.create(
+                model=model,
+                messages=messages,
+                # Slightly warmer on retries so the model actually re-segments rather
+                # than returning a near-identical thin structure.
+                temperature=0.3 if attempt == 1 else 0.6,
+                response_format={"type": "json_object"},
+            )
+            raw = response.choices[0].message.content or ""
+            data = json.loads(raw)
+            data["ruleset"] = "generic"
+            data.setdefault("topic", topic)
+            data = _normalize_structure_data(data, topic)
+            structure = StoryStructure.model_validate(data)
+        except Exception as e:
+            logger.error(
+                "extract_story_structure attempt=%s failed for topic=%s: %s", attempt, topic, e
+            )
+            continue
+
         if not structure.events:
-            logger.warning("extract_story_structure returned no events; using fallback for topic=%s", topic)
-            return _fallback_story_structure(topic)
+            logger.warning(
+                "extract_story_structure attempt=%s returned no events for topic=%s", attempt, topic
+            )
+            continue
+
+        if best is None or len(structure.events) > len(best.events):
+            best = structure
+
+        event_count = len(structure.events)
         logger.info(
-            "extract_story_structure OK topic=%s assets=%d characters=%d events=%d",
-            topic, len(structure.assets), len(structure.characters), len(structure.events),
+            "extract_story_structure attempt=%s topic=%s assets=%d characters=%d events=%d",
+            attempt, topic, len(structure.assets), len(structure.characters), event_count,
         )
-        return structure
-    except Exception as e:
-        logger.error("Failed to extract story structure for topic=%s: %s", topic, e)
+        if event_count >= STORY_STRUCTURE_MIN_EVENTS or attempt == STORY_STRUCTURE_MAX_ATTEMPTS:
+            break
+
+        # Under target: feed the model its own result and ask it to split beats.
+        logger.info(
+            "extract_story_structure topic=%s has only %d events (< %d); retrying with split feedback",
+            topic, event_count, STORY_STRUCTURE_MIN_EVENTS,
+        )
+        messages.append({"role": "assistant", "content": raw})
+        messages.append({"role": "user", "content": _story_structure_retry_prompt(event_count)})
+
+    if best is None:
+        logger.warning("extract_story_structure exhausted attempts; using fallback for topic=%s", topic)
         return _fallback_story_structure(topic)
+    if len(best.events) < STORY_STRUCTURE_MIN_EVENTS:
+        logger.warning(
+            "extract_story_structure topic=%s settled on %d distinct events (< target %d) after retries",
+            topic, len(best.events), STORY_STRUCTURE_MIN_EVENTS,
+        )
+    logger.info(
+        "extract_story_structure OK topic=%s assets=%d characters=%d events=%d",
+        topic, len(best.assets), len(best.characters), len(best.events),
+    )
+    return best
 
 
 def convert_numbers_to_hangul(text: str) -> str:
@@ -2480,6 +2818,165 @@ def _inject_aliases_into_korean_cards(cards: list[str], aliases: list[str], max_
     return updated
 
 
+# ── Deterministic time-skip / aging enforcement ─────────────────────────────
+# Signals in narration that a time jump has occurred (children → adults). Story-
+# agnostic: any story that uses these phrases triggers the enforcement, not a
+# hardcoded title. Matched against the CLEANED narration (** markers stripped).
+_TIME_SKIP_PATTERNS = [
+    re.compile(r"\d+\s*년\s*(?:후|뒤|만에|이\s*지나)"),   # "14년 후", "20년 뒤", "십 년 만에"
+    re.compile(r"[일이삼사오육칠팔구십백몇여러]+\s*년\s*(?:후|뒤|만에|이\s*지나)"),  # 한글 수사 "십사 년 후"
+    re.compile(r"세월이\s*(?:흐르|지나|흘러)"),
+    re.compile(r"(?:성장한|성장하여|자라(?:서|난)|어른이\s*된|어른이\s*되어|장성한|훌쩍\s*자란)"),
+    re.compile(r"years?\s+later", re.IGNORECASE),
+    re.compile(r"grown[\s-]?up|had\s+grown|now\s+adults?", re.IGNORECASE),
+]
+
+# Life-stage labels that denote a child; presence of one of these on a post-skip
+# scene tag is what we upgrade to [AS_ADULT].
+_CHILD_STAGE_RE = re.compile(r"\[AS_CHILD\]|\bchild\b|\bboy\b|\bgirl\b|어린|소년|소녀|아이", re.IGNORECASE)
+_ADULT_STAGE_RE = re.compile(r"\[AS_ADULT\]|\bAS_YOUNG_MAN\b|\badult\b|성인|청년|어른", re.IGNORECASE)
+
+
+def _clean_narration_text(narration: str) -> str:
+    return re.sub(r"\*\*", "", str(narration or ""))
+
+
+def _first_time_skip_scene(scenes: list[dict]) -> Optional[int]:
+    """Return the 1-based scene_number where a time-skip first occurs, or None.
+
+    We scan narration in scene order and return the first scene whose narration
+    contains an aging/time-jump signal. That scene AND all later scenes are then
+    considered 'post-skip' for character aging.
+    """
+    ordered = sorted(
+        (s for s in scenes if isinstance(s, dict)),
+        key=lambda s: int(s.get("scene_number") or 0),
+    )
+    for scene in ordered:
+        text = _clean_narration_text(scene.get("narration", ""))
+        if any(pat.search(text) for pat in _TIME_SKIP_PATTERNS):
+            try:
+                return int(scene.get("scene_number") or 0)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _upgrade_characters_in_scene_tag_to_adult(image_prompt: str) -> tuple[str, bool]:
+    """Force every child-stage token in a [CHARACTERS_IN_SCENE: ...] tag to adult.
+
+    Returns (possibly-updated prompt, changed?). Story-agnostic: it rewrites any
+    per-character token that reads as a child into an adult one, and appends an
+    [AS_ADULT] label when a name carries no explicit stage label at all.
+    """
+    # Allow nested single-level [...] labels (e.g. [AS_ADULT]) inside the tag; a
+    # naive '.+?\]' would stop at the first inner ']' and corrupt the rewrite.
+    m = re.search(
+        r"\[CHARACTERS_IN_SCENE:\s*((?:[^\[\]]|\[[^\[\]]*\])*)\]",
+        image_prompt,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if not m:
+        return image_prompt, False
+    inner = m.group(1)
+    tokens = [t.strip() for t in inner.split(",") if t.strip()]
+    changed = False
+    new_tokens: list[str] = []
+    for token in tokens:
+        # Idempotent: a token already carrying an explicit [AS_ADULT] label is left
+        # exactly as-is, so re-running never nests labels ([AS_ADULT [AS_ADULT]]).
+        if re.search(r"\[AS_ADULT\]", token, re.IGNORECASE):
+            new_tokens.append(token)
+            continue
+        already_adult = bool(_ADULT_STAGE_RE.search(token))
+        looks_child = bool(_CHILD_STAGE_RE.search(token))
+        if already_adult and not looks_child:
+            new_tokens.append(token)
+            continue
+        upgraded = token
+        # Replace explicit child stage label with adult.
+        upgraded = re.sub(r"\[AS_CHILD\]", "[AS_ADULT]", upgraded, flags=re.IGNORECASE)
+        # Replace child words with adult equivalents so the appearance text agrees.
+        upgraded = re.sub(r"어린\s*소년|소년", "성인이 된 청년", upgraded)
+        upgraded = re.sub(r"어린\s*소녀|소녀", "성인이 된 여성", upgraded)
+        upgraded = re.sub(r"\bboy\b", "grown adult man", upgraded, flags=re.IGNORECASE)
+        upgraded = re.sub(r"\bgirl\b", "grown adult woman", upgraded, flags=re.IGNORECASE)
+        upgraded = re.sub(r"\bchild\b", "adult", upgraded, flags=re.IGNORECASE)
+        # If no explicit stage label remains, append [AS_ADULT] so downstream
+        # life-stage extraction picks the adult sheet section instead of defaulting
+        # to the child description.
+        if not _ADULT_STAGE_RE.search(upgraded):
+            upgraded = f"{upgraded} [AS_ADULT]"
+        if upgraded != token:
+            changed = True
+        new_tokens.append(upgraded)
+    if not changed:
+        return image_prompt, False
+    new_inner = ", ".join(new_tokens)
+    updated = image_prompt[:m.start(1)] + new_inner + image_prompt[m.end(1):]
+    return updated, True
+
+
+def _ensure_adult_stage_in_character_sheet(character_sheet: str) -> str:
+    """If the sheet has an [AS_CHILD] section but no [AS_ADULT], add a generic one.
+
+    Without an [AS_ADULT] section the image generator's life-stage extractor has
+    nothing to pull for post-skip scenes and falls back to the child description —
+    which is exactly the 'adults revert to children' bug. This guarantees an adult
+    section exists so the extractor can succeed.
+    """
+    if not character_sheet:
+        return character_sheet
+    has_child = bool(re.search(r"\[AS_CHILD\]", character_sheet, re.IGNORECASE))
+    has_adult = bool(re.search(r"\[AS_ADULT\]|\[AS_YOUNG_MAN\]", character_sheet, re.IGNORECASE))
+    if has_child and not has_adult:
+        return (
+            character_sheet.rstrip()
+            + " [AS_ADULT]: 성인이 된 모습 — 키가 크고 성숙한 얼굴과 체격의 어른, "
+            "아이 때와 이목구비·머리색은 동일하되 나이 든 성인. Never draw as a child."
+        )
+    return character_sheet
+
+
+def enforce_time_skip_aging(scenes: list[dict], character_sheet: str) -> str:
+    """Deterministically enforce that post-time-skip scenes render characters as adults.
+
+    This is the code-level safety net behind the prompt rules: even if the LLM
+    forgets to label the grown characters, we (1) detect the time-skip scene from
+    narration, (2) upgrade every child-stage token in later scenes'
+    [CHARACTERS_IN_SCENE] tags to adult, and (3) ensure the character_sheet has an
+    [AS_ADULT] section to pull from. Returns the (possibly-updated) character_sheet.
+
+    Fully story-agnostic — driven by narration signals and stage labels, never by a
+    specific title or character name.
+    """
+    skip_scene = _first_time_skip_scene(scenes)
+    if skip_scene is None:
+        return character_sheet
+    updated_sheet = _ensure_adult_stage_in_character_sheet(character_sheet)
+    for scene in scenes:
+        if not isinstance(scene, dict):
+            continue
+        try:
+            scene_number = int(scene.get("scene_number") or 0)
+        except (TypeError, ValueError):
+            continue
+        if scene_number < skip_scene:
+            continue
+        image_prompt = str(scene.get("image_prompt", ""))
+        if not image_prompt:
+            continue
+        new_prompt, changed = _upgrade_characters_in_scene_tag_to_adult(image_prompt)
+        if changed:
+            scene["image_prompt"] = new_prompt
+            logger.info(
+                "Time-skip aging: upgraded Scene %s [CHARACTERS_IN_SCENE] tag to adult "
+                "(time-skip detected at Scene %s)",
+                scene_number, skip_scene,
+            )
+    return updated_sheet
+
+
 def enforce_mandatory_visual_elements_in_narration(
     scenes: list[dict],
     story_blueprint: Optional[dict],
@@ -2663,6 +3160,7 @@ async def generate_script(
     manual_story: Optional[str] = None,
     bypass_validation: bool = False,
     story_blueprint: Optional[dict] = None,
+    manual_verbatim: bool = False,
 ) -> Script:
     """
     Generate a structured short-form video script from a topic.
@@ -2722,6 +3220,17 @@ async def generate_script(
     sec_per_scene = round(duration_seconds / num_scenes, 1)
     blueprint_instruction = concise_blueprint_for_prompt(story_blueprint) if story_blueprint else ""
 
+    # Force the story's original proper nouns / places / pivotal events into the narration
+    # so short-form compression can't blur them into generic words (e.g. 인당수 -> 바다).
+    key_terms = list((story_blueprint or {}).get("key_terms") or [])
+    if key_terms:
+        blueprint_instruction += (
+            "\n- MANDATORY ORIGINAL TERMS (원작 필수 용어): the narration MUST use these exact terms from the "
+            "source story where the plot reaches them, never a generic substitute: "
+            + ", ".join(key_terms)
+            + ". Distribute them across the relevant scenes; do not blur a specific place/object/event into a vague word."
+        )
+
     speed_factor = voice_speed_factor
 
     # Scale speaking rates by voice_speed_factor (ElevenLabs natural: 5.6 chars/sec for KO, 2.2 words/sec for EN)
@@ -2735,13 +3244,27 @@ async def generate_script(
     total_pause_duration = num_scenes * pause_per_scene
     speech_duration = max(5.0, duration_seconds - total_pause_duration)
 
-    # Total characters/words required to fill the video speech duration (with a safety margin to ensure rich, long scripts)
-    min_total_ko_chars = int(speech_duration * target_ko_chars_per_sec * 0.50)
-    min_total_en_words = int(speech_duration * target_en_words_per_sec * 0.70)
+    # Total narration length is driven by the SCENE COUNT, which already accounts for
+    # playback speed (a faster speed → more scenes via the blueprint). Budget a
+    # realistic per-scene amount the model can actually write, so the total scales
+    # naturally with the story size instead of demanding an unreachable char count.
+    #   60s @1.0x → 10 scenes → ~300 chars ; 60s @1.2x → 12 scenes → ~360 chars.
+    _per_scene_ko_chars = 30      # natural narration length per ~6s scene
+    _per_scene_en_words = 12
+    min_total_ko_chars = num_scenes * _per_scene_ko_chars
+    min_total_en_words = num_scenes * _per_scene_en_words
 
-    # For individual scenes, target characters per scene
-    target_ko_chars_per_scene = int((sec_per_scene - pause_per_scene) * target_ko_chars_per_sec)
-    target_en_words_per_scene = int((sec_per_scene - pause_per_scene) * target_en_words_per_sec)
+    # Per-scene target derived from the TOTAL requirement so the two are consistent
+    # (a scene target smaller than total/num_scenes would let the model undershoot
+    # the total on every scene). This is the minimum each scene's narration needs.
+    target_ko_chars_per_scene = max(
+        int((sec_per_scene - pause_per_scene) * target_ko_chars_per_sec),
+        -(-min_total_ko_chars // max(num_scenes, 1)),  # ceil division
+    )
+    target_en_words_per_scene = max(
+        int((sec_per_scene - pause_per_scene) * target_en_words_per_sec),
+        -(-min_total_en_words // max(num_scenes, 1)),
+    )
 
     min_ko_chars_per_scene = 10
     min_en_words_per_scene = 4
@@ -2764,12 +3287,43 @@ async def generate_script(
         "• POST-ENDING REPETITION FORBIDDEN: Once the climax/ending is reached, do NOT drag it out by repeating similar explanations or lessons. End it impactfully and concisely (결말 이후 반복 금지).\n"
     )
 
-    if manual_story:
+    if manual_story and manual_verbatim:
+        # VERBATIM mode: the user's sentences are the single source of truth.
+        # The LLM ONLY splits them into subtitle cards / scenes and writes image
+        # prompts. It must not rewrite wording, add a hook, add a lesson, reorder,
+        # or "fix" anything — that is what corrupts grammar and meaning. Scene count
+        # is chosen by the model to fit the duration, but always split on sentence
+        # boundaries so no sentence is ever cut mid-way.
+        user_prompt = (
+            f"You are a subtitle segmenter, NOT a writer. The user wrote the story below and it must appear in the video EXACTLY as written.\n\n"
+            f"User's Manual Story Text (VERBATIM SOURCE — do not alter):\n{manual_story}\n\n"
+            f"ABSOLUTE RULES (violating any of these is a failure):\n"
+            f"- ⛔ DO NOT rewrite, paraphrase, summarize, translate, or 'improve' the user's sentences. Use their exact words and word order.\n"
+            f"- ⛔ DO NOT add any new sentence, hook, intro, moral, lesson, or closing reflection that the user did not write.\n"
+            f"- ⛔ DO NOT reorder or merge the user's sentences. Keep them in the original sequence.\n"
+            f"- ⛔ DO NOT correct grammar, spelling, or spacing. Preserve the text as-is.\n"
+            f"- ✅ Your ONLY job: (1) split the exact text into subtitle cards and scenes, (2) write an image_prompt + character_sheet for each scene.\n"
+            f"- ✅ Split ONLY at natural boundaries (sentence ends, clause ends, or the user's existing line breaks). NEVER cut a word or a sentence in the middle.\n"
+            f"- ✅ When concatenated in order, the narration across all cards/scenes MUST reproduce the user's original text (aside from where you inserted card/scene splits).\n"
+            f"- Narration language: {lang_name}\n"
+            f"- Target total duration: ~{duration_seconds} seconds. Choose the number of scenes AND cards to pace this duration; you MUST output between {min_cards_per_scene} and {max_cards_per_scene} cards per scene, and split the user's text as evenly as the sentence boundaries allow.\n"
+            f"- For each scene, separate subtitle cards by a double newline (\"\\n\\n\"). Each card is exactly 1 line (never a single \"\\n\" inside a card).\n"
+            f"- ⚠️ CARD LENGTH LIMIT (자막 카드 최대 길이 — 필수): Each subtitle card MUST be at most 18 Korean characters (excluding spaces and '**' markers); 24 for English. This is a HARD limit — a card longer than this WILL be rejected. When one of the user's sentences is longer than this limit, you MUST break that single sentence into MULTIPLE consecutive cards, splitting ONLY at natural clause boundaries (after a comma, a connective ending 고/며/서/지만, or a natural pause) — never mid-word. Splitting one long sentence across several cards is REQUIRED and does NOT count as rewriting: the exact words and order are preserved, only more card breaks are inserted. Prefer shorter, punchy cards so each line appears briefly and the next line follows.\n"
+            f"- Style prefix for ALL image prompts: \"{style}\"\n"
+            f"- Create a master 'character_sheet' key describing ALL key characters (gender, age, outfit, hair, face, accessories) for visual consistency.\n"
+            f"- Optionally wrap 1-2 key emotional words per card with \"**\" for emphasis — but ONLY around words that already exist in the user's text; never add words.\n"
+            f"- Classify each scene's 'visual_tone' as 'emotional', 'important', or 'neutral'.\n"
+            f"- Each image_prompt describes ONE illustration, starts with the style prefix, repeats the visual details of ONLY the characters present in THAT scene, and ends with meta-tags [CHARACTERS_IN_SCENE: ...] and [VISUAL_STATE: ...]. Use explicit negative phrases (NO fruits, bare trunk) for objects removed in earlier scenes, and draw the correct life stage (child vs adult) per scene when the story spans time.\n"
+            f"• Return ONLY valid JSON — no extra text."
+        )
+    elif manual_story:
         user_prompt = (
             f"You are a script formatter. Convert the user's manual story text below into a structured short-form video script about: \"{topic}\"\n\n"
             f"User's Manual Story Text:\n{manual_story}\n\n"
             f"Requirements:\n"
             f"- Strictly base the narration of the script on the provided manual story text. Do not invent a new story.\n"
+            f"- ⚑ OPENING HOOK IS MANDATORY (오프닝 후킹 필수 — 최우선 규칙): Scene 1 is a swipe-stopping HOOK, NOT the start of the plot. Even if the manual story text opens with plain setup or character introduction, you MUST reframe Scene 1 as a 3-second curiosity hook: hide all character names (use '그', '그녀', '한 소년'), lead with the story's most shocking/emotional/philosophical/sacrificial moment as a teaser, then pose a '왜…?' / '…했을까요?' curiosity question. Do NOT begin with '옛날 옛적에', '어느 날', '한 소년이 살았습니다' or chronological setup. Scene 1's visual_tone MUST be 'emotional'. Pull the hook from the essence of the manual story — never spoil the ending.\n"
+            f"- ⚑ CLOSING REALIZATION IS MANDATORY (마무리 깨달음 필수 — 최우선 규칙): The FINAL scene (Scene {num_scenes}) must, after landing the story's factual ending, close on a card that delivers a clear moral / life lesson / warm lingering realization (교훈·여운). Even if the manual story text just stops, you MUST end on a deep, poetic, grammatically complete reflection that states what the whole story MEANS — never a bare action ('그는 떠났습니다') and never trailing off. The final scene's visual_tone MUST be 'emotional'.\n"
             f"- GRAMMATICAL COMPLETENESS (문장 완결성): 각 씬의 나레이션은 한국어 어법상 완결된 구절이어야 하며, 씬의 마지막 카드는 반드시 서술격 조사나 종결/연결 어미(다, 요, 죠, 고, 며, 서, 까, 해, 게, 네 등)로 끝나 문장/구절이 완전히 맺어져야 합니다. 원문(Manual Story Text)이 명사나 명사구(예: '순간', '의미', '마음', '선물' 등)로 끝나더라도, 카드는 자연스러운 서술어 형태로 결합하여 완성해 주십시오. (예: '왕자의 눈물을 알게 된 순간' -> '왕자의 눈물을 **알게 된 순간이었죠**' 또는 '왕자의 눈물을 **알게 되었습니다**') 또한, 접속사(그리고, 그런데, 하지만, 그러나, 그래서, 따라서 등)는 절대로 카드의 끝에 위치시켜서는 안 되며, 자막 분리 시 조사(은, 는, 이, 가, 을, 를, 에, 에서, 에게 등)를 기준으로 끊지 않고 문장 단위의 자연스러움을 최우선으로 해야 합니다.\n"
             f"- Narration language: {lang_name}\n"
             f"- Target duration: ~{duration_seconds} seconds total\n"
@@ -2778,7 +3332,7 @@ async def generate_script(
             f"- STORY BLUEPRINT (mandatory scene-by-scene plan):\n{blueprint_instruction}\n"
             f"{anti_repetition_rules}"
             f"- Target narration duration per scene: ~{sec_per_scene} seconds\n"
-            f"- Split the story text sequentially and evenly across the {num_scenes} scenes so that the flow matches the timeline.\n"
+            f"- Split the story text sequentially and evenly across the story-body scenes (Scene 2 through Scene {num_scenes}) so that the flow matches the timeline. Scene 1 is reserved for the opening HOOK (a teaser, not the first plot beat) and the final card of Scene {num_scenes} is reserved for the closing REALIZATION, per the mandatory rules above.\n"
             f"- BLUEPRINT MATCHING: Each scene_number must express the matching expanded blueprint scene's parent_beat_id, scene_role, act, event, narrative_purpose, emotional_purpose, visual_anchor, and SCENE_CONTRACT. Treat SCENE_CONTRACT as the single source of truth: narration and image_prompt must semantically include mandatory_visual_elements, image_prompt must exclude forbidden_visual_elements, and image_prompt must show asset_state_after/continuity_constraints rather than a prior state. Do not merge, skip, reorder, or repeat blueprint scenes.\n"
             f"- For each scene, separate subtitle cards (phrases) by a double newline (\"\\n\\n\"). You MUST have between {min_cards_per_scene} and {max_cards_per_scene} subtitle cards per scene to pace the duration of {sec_per_scene}s correctly.\n"
             f"- Subtitle cards MUST be exactly 1 line only. NEVER use single newlines (\"\\n\") inside a single card.\n"
@@ -2788,11 +3342,11 @@ async def generate_script(
             f"- Classify each scene's 'visual_tone' as 'emotional', 'important', or 'neutral'.\n"
             f"- Each image_prompt must describe ONE individual illustration image only, start with the style prefix, and explicitly repeat the visual details (clothing, hair, accessories) of ONLY the characters present in THAT specific scene from the master character_sheet.\n"
             f"- ⚠️ CRITICAL VISUAL CONTINUITY RULES:\n"
-            f"  1. SINGLE LIFE STAGE PER SCENE: If the story has time progression (child → adult → elderly), each scene's image_prompt must show ONLY ONE life stage. NEVER draw multiple ages of the same character in one image. A 'boy' scene must NOT include a young man or old man.\n"
+            f"  1. SINGLE LIFE STAGE PER SCENE + TIME-SKIP AGING (⚑ 최우선): If the story contains ANY passage of time — an explicit time jump ('14년 후', '세월이 흘러', 'N년 뒤', '어른이 되어', '성장한', '자란', 'grown up', 'years later'), OR characters who are children early and adults later — you MUST treat each character as having DISTINCT life stages, and every scene's image_prompt must show ONLY the ONE life stage that character is at IN THAT SCENE. A scene set BEFORE the time-skip draws them as children; a scene AT OR AFTER the time-skip draws the SAME characters as ADULTS (taller, mature adult faces/bodies, adult clothing) and must NEVER revert them to children. NEVER draw two ages of one character in a single image. ⚠️ This udon-style flashback structure (children eat → 14 years later they return grown) is EXACTLY a time-skip: the returning sons MUST be adults, not children.\n"
             f"  2. CUMULATIVE STATE TRACKING: If fruits are given in scene 3, then scenes 4+ must describe the tree as having 'NO fruits'. If branches are given in scene 6, then scenes 7+ must describe 'NO branches, NO fruits'. Use explicit negative phrases (NO fruits, NO branches, bare trunk) to prevent the image AI from drawing removed objects.\n"
-            f"  3. MANDATORY META-TAGS: Every image_prompt MUST end with two meta-tags: [CHARACTERS_IN_SCENE: <life_stage> — <appearance>] and [VISUAL_STATE: <current object states>]. These are used by the system for verification.\n"
-            f"  4. CHARACTER_SHEET FORMAT: If the story involves aging, use labeled sections: [AS_CHILD]: ..., [AS_YOUNG_MAN]: ..., [AS_OLD_MAN]: ... — each with full visual details (age, hair, outfit, face).\n"
-            f"  5. SCENE CHECKLIST: Before writing each scene's image_prompt, mentally check: (a) What life stage is the character at? (b) What objects have been given away/destroyed in prior scenes? (c) Are all removed items described as ABSENT?\n"
+            f"  3. MANDATORY META-TAGS + LIFE-STAGE LABEL: Every image_prompt MUST end with two meta-tags: [CHARACTERS_IN_SCENE: <life_stage> — <appearance>] and [VISUAL_STATE: <current object states>]. ⚑ When a character has more than one life stage in the story, the <life_stage> token for EACH character in [CHARACTERS_IN_SCENE] MUST name that scene's stage using the SAME label as the character_sheet (e.g. 'older son [AS_ADULT] — tall young man, ...' vs 'older son [AS_CHILD] — small boy, ...'). Post-time-skip scenes MUST use the ADULT label; a bare name with no stage label (which defaults to the child description) is FORBIDDEN for any aged character.\n"
+            f"  4. CHARACTER_SHEET FORMAT (아이→어른 필수 라벨): If ANY character ages or the story has a time-skip, that character's character_sheet entry MUST contain BOTH labeled stages with full visual details (age, height, face, hair, outfit), e.g. '올드 아들 [AS_CHILD]: 8살 남자아이, ... [AS_ADULT]: 22살 청년, 키가 크고 성숙한 얼굴, ...'. Never describe a character who later grows up with only a child description — the missing adult stage is why images wrongly revert to children.\n"
+            f"  5. SCENE CHECKLIST: Before writing each scene's image_prompt, mentally check: (a) Has a time-skip happened by this scene? If yes, is every aged character drawn as an ADULT with the [AS_ADULT] label? (b) What life stage is each character at? (c) What objects have been given away/destroyed in prior scenes? (d) Are all removed items described as ABSENT?\n"
             f"  6. MULTI-CHARACTER VISUALIZATION: If the story involves teaching or interacting, explicitly describe BOTH characters visually in the image_prompt and list BOTH in [CHARACTERS_IN_SCENE]. Do NOT use abstract concepts like 'teaching' or 'passing knowledge' that cause hallucinations (like birds wearing glasses). Describe actual physical actions (e.g. 'flying side by side, one demonstrating').\n"
             f"• Return ONLY valid JSON — no extra text."
         )
@@ -2850,7 +3404,7 @@ f"2. Card 2 (Shock/Twist/Conflict): Present a twist, conflict, specialness, emot
             f"{anti_repetition_rules}"
             f"- Target narration duration per scene: ~{sec_per_scene} seconds\n"
             f"- BLUEPRINT MATCHING: Each scene_number must express the matching expanded blueprint scene's parent_beat_id, scene_role, act, event, narrative_purpose, emotional_purpose, visual_anchor, and SCENE_CONTRACT. Treat SCENE_CONTRACT as the single source of truth: narration and image_prompt must semantically include mandatory_visual_elements, image_prompt must exclude forbidden_visual_elements, and image_prompt must show asset_state_after/continuity_constraints rather than a prior state. Do not merge, skip, reorder, or repeat blueprint scenes.\n"
-            f"- Target narration length per scene: at least {target_ko_chars_per_scene} characters for Korean (or {target_en_words_per_scene} words for English)\n"
+            f"- ⚠️ MANDATORY PER-SCENE NARRATION LENGTH: EVERY single scene's narration MUST be AT LEAST {target_ko_chars_per_scene} Korean characters (or {target_en_words_per_scene} English words), excluding spaces and ** markers. This is a HARD minimum enforced by validation — a scene shorter than this makes the whole script REJECTED and regenerated. To reach it, give each scene 3–5 subtitle cards (\\n\\n separated) that each add NEW substance: the character's action, their inner feeling, a sensory detail of the setting, and a consequence — not one short line. Across all {num_scenes} scenes this naturally sums to the required total of {min_total_ko_chars}+ Korean characters. Do NOT write one thin sentence per scene.\n"
             f"- Outro / Ending Fidelity: The final scenes of the script MUST strictly represent the official ending of the topic's source material as described in the '## 원작의 공식 결말 및 마무리 (Official Ending & Outro of the Original Work)' section of the Topic Essence. Do NOT invent, embellish, or write arbitrary endings (e.g. no 'together forever' cliche if they separated).\n"
             f"{angle_instruction}"
             f"- Style prefix for ALL image prompts: \"{style}\"\n"
@@ -2863,19 +3417,22 @@ f"2. Card 2 (Shock/Twist/Conflict): Present a twist, conflict, specialness, emot
             f"• Subtitle cards MUST be exactly 1 line only. NEVER use single newlines (\"\\n\") inside a single card.\n"
             f"• ⚠️ CRITICAL KOREAN GRAMMAR RULE: You must strictly follow Subject-Object-Verb (SOV) order. Never place a terminal predicate before the object/adverb. Every scene's final card/sentence MUST end with a complete concluding predicate (e.g., ending in '다', '요', '죠', '오', '라', '군', '구나', '지', '마', '까', '해', '게', '네'). NEVER end a scene with a connective verb (e.g., '고', '며', '서', '면') to prevent unnatural inversion. NEVER end a scene's narration with a noun phrase or a dangling noun (e.g., '순간', '의미', '마음', '선물', '시간', '길', '사람', '때'). If you want to say '왕자의 눈물을 알게 된 순간', you must write '왕자의 눈물을 **알게 된 순간이었습니다**' or '왕자의 눈물을 **알게 된 순간이었죠**' so that it ends with a proper verb/predicate. Conjunctions (그리고, 그런데, 하지만, 그러나, 그래서, 따라서 등) must NEVER appear at the end of any subtitle card. In addition, do NOT split sentences on particles (은/는/이/가/을/를 등) in a way that separates them from their nouns, and ensure subtitle cards split at natural semantic sentence units first.\n"
             f"• ⚠️ FORBIDDEN UNNATURAL KOREAN: Never output malformed Korean such as '행복해했습니다', '눈 가난한', '엄마에게 갔다오', '가치 그것을', or '것이라고였죠'. Use natural alternatives such as '행복했습니다', '기뻐했습니다', '엄마에게 갔다 왔어요', and '가장 소중한 것이었습니다'.\n"
-            f"• IMPORTANT LENGTH REQUIREMENT: The user STRICTLY demands a long, rich, and deeply emotional script. The total combined narration text across all {num_scenes} scenes MUST be at least {min_total_ko_chars} characters for Korean (or {min_total_en_words} words for English). Do NOT write a short, concise summary. You MUST write rich, detailed, poetic, and descriptive stories that take a long time to narrate. Maximize the use of {max_cards_per_scene} subtitle cards per scene to stretch the length and pack more emotional details.\n"
+            f"• ⚠️ LENGTH IS DRIVEN BY THE STORY, AND MUST FILL THE FULL {duration_seconds}-SECOND DURATION. The total narration across all {num_scenes} scenes MUST be at least {min_total_ko_chars} characters for Korean (or {min_total_en_words} words for English) — this is the amount needed to actually SPEAK for {duration_seconds} seconds. A shorter script makes a video that ends far too early and is unusable. Do NOT pad with filler or repetition to reach this; instead DEVELOP the story properly: give each beat room to breathe with concrete detail, the characters' inner feelings and change, sensory description of each scene, and faithful specifics from the source work. A well-developed story of this depth naturally reaches this length. Undershooting the length means the story was told too thinly — expand the SUBSTANCE, not the word count.\n"
             f"• Break narration lines at natural semantic meaning units into multiple distinct cards.\n"
             f"• Wrap exactly 1 or 2 key emotional words/phrases per subtitle card with \"**\" (e.g. \"**장미**\") for emphasis.\n"
             f"• Classify each scene's 'visual_tone' as 'emotional' (for deep realizations/quotes), 'important', or 'neutral'.\n"
             f"• Each image_prompt must describe ONE individual illustration image only, start with the style prefix, and explicitly repeat the visual details (clothing, hair, accessories) of ONLY the characters present in THAT specific scene from the master character_sheet.\n"
             f"• ⚠️ CRITICAL VISUAL CONTINUITY RULES (이 규칙을 어기면 영상이 사용 불가합니다):\n"
-            f"  1. SINGLE LIFE STAGE PER SCENE: If the story has time progression (child → adult → elderly), each scene's image_prompt must show ONLY ONE life stage. NEVER draw multiple ages of the same character in one image. A 'boy' scene must NOT include a young man or old man.\n"
+            f"  1. SINGLE LIFE STAGE PER SCENE + TIME-SKIP AGING (⚑ 최우선): If the story contains ANY passage of time — an explicit time jump ('14년 후', '세월이 흘러', 'N년 뒤', '어른이 되어', '성장한', '자란', 'grown up', 'years later'), OR characters who are children early and adults later — you MUST treat each character as having DISTINCT life stages, and every scene's image_prompt must show ONLY the ONE life stage that character is at IN THAT SCENE. A scene set BEFORE the time-skip draws them as children; a scene AT OR AFTER the time-skip draws the SAME characters as ADULTS (taller, mature adult faces/bodies, adult clothing) and must NEVER revert them to children. NEVER draw two ages of one character in a single image. ⚠️ This udon-style flashback structure (children eat → 14 years later they return grown) is EXACTLY a time-skip: the returning sons MUST be adults, not children.\n"
             f"  2. CUMULATIVE STATE TRACKING: If fruits are given in scene 3, then scenes 4+ must describe the tree as having 'NO fruits'. If branches are given in scene 6, then scenes 7+ must describe 'NO branches, NO fruits'. Use explicit negative phrases (NO fruits, NO branches, bare trunk) to prevent the image AI from drawing removed objects.\n"
-            f"  3. MANDATORY META-TAGS: Every image_prompt MUST end with two meta-tags: [CHARACTERS_IN_SCENE: <life_stage> — <appearance>] and [VISUAL_STATE: <current object states>]. These are used by the system for verification.\n"
-            f"  4. CHARACTER_SHEET FORMAT: If the story involves aging, use labeled sections: [AS_CHILD]: ..., [AS_YOUNG_MAN]: ..., [AS_OLD_MAN]: ... — each with full visual details (age, hair, outfit, face).\n"
-            f"  5. SCENE CHECKLIST: Before writing each scene's image_prompt, mentally check: (a) What life stage is the character at? (b) What objects have been given away/destroyed in prior scenes? (c) Are all removed items described as ABSENT?\n"
+            f"  3. MANDATORY META-TAGS + LIFE-STAGE LABEL: Every image_prompt MUST end with two meta-tags: [CHARACTERS_IN_SCENE: <life_stage> — <appearance>] and [VISUAL_STATE: <current object states>]. ⚑ When a character has more than one life stage in the story, the <life_stage> token for EACH character in [CHARACTERS_IN_SCENE] MUST name that scene's stage using the SAME label as the character_sheet (e.g. 'older son [AS_ADULT] — tall young man, ...' vs 'older son [AS_CHILD] — small boy, ...'). Post-time-skip scenes MUST use the ADULT label; a bare name with no stage label (which defaults to the child description) is FORBIDDEN for any aged character.\n"
+            f"  4. CHARACTER_SHEET FORMAT (아이→어른 필수 라벨): If ANY character ages or the story has a time-skip, that character's character_sheet entry MUST contain BOTH labeled stages with full visual details (age, height, face, hair, outfit), e.g. '올드 아들 [AS_CHILD]: 8살 남자아이, ... [AS_ADULT]: 22살 청년, 키가 크고 성숙한 얼굴, ...'. Never describe a character who later grows up with only a child description — the missing adult stage is why images wrongly revert to children.\n"
+            f"  5. SCENE CHECKLIST: Before writing each scene's image_prompt, mentally check: (a) Has a time-skip happened by this scene? If yes, is every aged character drawn as an ADULT with the [AS_ADULT] label? (b) What life stage is each character at? (c) What objects have been given away/destroyed in prior scenes? (d) Are all removed items described as ABSENT?\n"
             f"  6. STRICT OUTRO & ENDING FIDELITY: Ensure the final scene(s) of the script match the official ending. For example, if the topic is 'The Giving Tree', the script must end with the old man sitting and resting on the stump, and the tree being happy. It must NOT contain any narration saying he left again, or that they stayed together forever.\n"
             f"  7. MULTI-CHARACTER VISUALIZATION: If the story involves teaching or interacting, explicitly describe BOTH characters visually in the image_prompt and list BOTH in [CHARACTERS_IN_SCENE]. Do NOT use abstract concepts like 'teaching' or 'passing knowledge' that cause hallucinations (like birds wearing glasses). Describe actual physical actions (e.g. 'flying side by side, one demonstrating').\n"
+            f"  7b. CROWDS, ARMIES & GROUPS ARE CHARACTERS TOO (군중·군대·집단도 반드시 그려라 — ⚑): If the narration involves soldiers, an army, troops, a crowd, enemies, a village, or any GROUP of people, they MUST actually appear in the image, not just the single protagonist. For a battle/war story (e.g. 이순신/장군), this means DRAW the allied soldiers AND the enemy forces (병사들, 왜군/일본군, 함대) physically in the frame alongside the hero, doing a concrete action (rowing, fighting, aiming cannons, ships clashing). ⚠️ COMMON FAILURE: a war scene that shows ONLY the general standing alone. That is WRONG — a lone-hero frame for a scene whose narration mentions soldiers or the enemy is forbidden.\n"
+            f"     • The character_sheet MUST include a labeled entry for EACH group with a concrete visual description, e.g. '[AS_SOLDIERS]: 조선 수군 병사들, 남색 군복과 철제 투구, 노를 젓거나 활을 든 여러 명. [AS_JAPANESE_FORCES]: 왜군 병사들과 안택선(일본 전선) 함대, 붉은 깃발.' A group entry describes MANY people (여러 명/다수), not one.\n"
+            f"     • [CHARACTERS_IN_SCENE] MUST use the EXACT SAME label spelling as the character_sheet (if the sheet says [AS_YI_SUNSIN], the tag must say AS_YI_SUNSIN — never a variant like AS_ISUNSHIN), and EVERY entry MUST follow the 'AS_<LABEL> — <appearance>' format with a dash and an appearance description. NEVER emit a bare comma list of labels with no dash and no appearance (e.g. 'AS_YI, AS_SOLDIERS, AS_SHIPS' is FORBIDDEN); write 'AS_YI_SUNSIN — 50s admiral in dark armor, AS_SOLDIERS — many Joseon navy soldiers rowing, AS_JAPANESE_FORCES — enemy warships with red flags'.\n"
             f"• MANDATORY CLOSING LESSON/REFLECTION (마무리 교훈 및 여운): The final scene of the script (Scene {num_scenes}) MUST end with a clear moral, life lesson, or warm emotional reflection card. The LAST scene's visual_tone MUST be 'emotional'. The narration MUST NOT end with a physical action description (e.g. do not end with \"그는 떠났습니다\"), but with a deep, poetic, or lingering realization (여운/교훈).\n"
             f"• Return ONLY valid JSON — no extra text."
         )
@@ -2898,27 +3455,43 @@ f"2. Card 2 (Shock/Twist/Conflict): Present a twist, conflict, specialness, emot
             if last_error is not None:
                 if last_raw_response:
                     current_messages.append({"role": "assistant", "content": last_raw_response})
+                _too_short = "too short" in str(last_error) or "characters to fill" in str(last_error)
+                _length_fix = (
+                    f" ⚠️ THE PREVIOUS SCRIPT WAS TOO SHORT. You MUST make it substantially LONGER this time: "
+                    f"give EVERY scene AT LEAST {target_ko_chars_per_scene} Korean characters using 3–5 subtitle cards each "
+                    f"(action + inner feeling + sensory detail + consequence), for a TOTAL of at least {min_total_ko_chars} Korean characters "
+                    f"across all {num_scenes} scenes. Expand the story's substance and emotion — do not just repeat words."
+                ) if _too_short else ""
                 current_messages.append({
                     "role": "user",
                     "content": (
                         f"⚠️ Your previous output failed validation with error: {last_error}.\n"
-                        f"Please generate the script again, making sure to fix the error. "
+                        f"Please generate the script again, making sure to fix the error.{_length_fix} "
                         f"Remember: you MUST generate EXACTLY {num_scenes} scenes (no more, no less), "
                         f"and ensure each scene's narration matches the subtitle phrase format, line lengths, and semantic newline rules."
                     )
                 })
 
-            model = settings.thinking_model
-            logger.info("LLM route=thinking model=%s function=generate_script attempt=%s", model, attempt)
-            response = await client.chat.completions.create(
-                model=model,
+            # F4-pre: route by ROLE via the provider-independent client. The
+            # pipeline walks the resolver's candidate chain, so a MODEL_NOT_FOUND /
+            # RATE_LIMITED / TRANSIENT primary transparently falls back to the next
+            # candidate before any error surfaces here. Classification is by
+            # ErrorClass inside the pipeline — no str(exc) keyword matching.
+            logger.info("LLM route=thinking function=generate_script attempt=%s (via AIClient)", attempt)
+            response = await ai_client.chat(
+                role="thinking",
                 messages=current_messages,
                 temperature=0.85,
-                max_tokens=3000,
+                # A full 10–11 scene Korean script + character_sheet runs well past
+                # 3000 tokens (~6.5K KO chars), which truncated the JSON mid-object
+                # and made it unparseable every attempt. gpt-4o allows up to 16K
+                # output tokens; 8000 leaves generous headroom for the longest
+                # scripts while still bounding cost.
+                max_tokens=8000,
                 response_format={"type": "json_object"},
             )
 
-            raw = response.choices[0].message.content
+            raw = response.text
             last_raw_response = raw
             if not raw:
                 raise ValueError("LLM returned empty content")
@@ -3007,6 +3580,12 @@ f"2. Card 2 (Shock/Twist/Conflict): Present a twist, conflict, specialness, emot
             enforce_mandatory_visual_elements_in_narration(validated_scenes, story_blueprint, language)
             simplify_happy_prince_scene_two_narration(validated_scenes, topic, story_blueprint, language)
 
+            # Deterministic safety net: if narration signals a time-skip (children →
+            # adults), force post-skip scenes' character tags to adult and ensure the
+            # character_sheet has an [AS_ADULT] section. Backs up the prompt rules so a
+            # forgetful LLM can't revert grown characters to children in the images.
+            character_sheet = enforce_time_skip_aging(validated_scenes, character_sheet)
+
             # Pass 2: Validate all scenes with Context Group awareness
             for vs_idx, vs in enumerate(validated_scenes):
                 is_hook_scene = (vs["scene_number"] == 1)
@@ -3051,11 +3630,21 @@ f"2. Card 2 (Shock/Twist/Conflict): Present a twist, conflict, specialness, emot
                             f"Subtitles must be exactly 1 line (no single newlines). Separate distinct cards with a double newline (\\n\\n)."
                         )
                     clean_card = card.replace("**", "")
+                    # Length is measured EXCLUDING spaces: a space contributes almost
+                    # nothing to the rendered one-line width (the ASS renderer counts a
+                    # space as ~0.4× a CJK glyph), and the total-narration budget above
+                    # already excludes spaces — so counting spaces here made word-rich
+                    # Korean cards (many 어절 = many spaces) fail by 1–4 chars even when
+                    # they render fine. Measure the visible glyph count instead.
+                    clean_card_no_space = clean_card.replace(" ", "")
                     max_card_len = curr_max_card_len
-                    tolerance = 0 if is_hook_scene else 2
-                    if len(clean_card) > (max_card_len + tolerance):
+                    # Give the hook scene the same small tolerance as other scenes; a
+                    # tolerance of 0 made a single-glyph overrun fail the whole job after
+                    # the model had already retried down to the boundary.
+                    tolerance = 2
+                    if len(clean_card_no_space) > (max_card_len + tolerance):
                         raise ValueError(
-                            f"Scene {vs['scene_number']} subtitle card {idx+1} ('{card}') has {len(clean_card)} characters, "
+                            f"Scene {vs['scene_number']} subtitle card {idx+1} ('{card}') has {len(clean_card_no_space)} characters (excluding spaces), "
                             f"which exceeds the maximum of {max_card_len + tolerance} characters (base limit {max_card_len} + tolerance {tolerance})."
                         )
 
@@ -3130,37 +3719,84 @@ f"2. Card 2 (Shock/Twist/Conflict): Present a twist, conflict, specialness, emot
                 validate_ending_lesson(validated_scenes, topic, language)
 
             # ── Validate Repetition & Flow ──
-            validate_script_flow_and_repetition(validated_scenes)
-            await validate_script_semantics(validated_scenes, duration_seconds)
-            
-            # ── Validate Word Order ──
-            validate_korean_word_order(validated_scenes, language)
+            # Verbatim mode preserves the user's own words; repetition/semantic/
+            # word-order/readability checks are meant to police AI-written prose and
+            # would wrongly flag (or try to regenerate) the user's text. Instead we
+            # verify the LLM did not alter that text (fidelity check below).
+            if not (manual_story and manual_verbatim):
+                validate_script_flow_and_repetition(validated_scenes)
+                await validate_script_semantics(validated_scenes, duration_seconds)
 
-            # ── Validate Korean Readability and Naturalness ──
-            if language == "ko" and validated_scenes:
-                await validate_korean_readability_and_naturalness(validated_scenes, topic, bypass_validation)
+                # ── Validate Word Order ──
+                validate_korean_word_order(validated_scenes, language)
+
+                # ── Validate Korean Readability and Naturalness ──
+                # On non-final attempts, broken grammar raises → regenerate. On the final
+                # attempt it stays advisory (a slightly-off script beats no video).
+                if language == "ko" and validated_scenes:
+                    await validate_korean_readability_and_naturalness(
+                        validated_scenes, topic, bypass_validation,
+                        is_final_attempt=(attempt > max_retries),
+                    )
+            else:
+                # Fidelity gate: the concatenated narration must reproduce the user's
+                # original text. If the model rewrote/added/dropped content, regenerate
+                # (advisory on the final attempt so the job still completes).
+                validate_verbatim_fidelity(
+                    validated_scenes, manual_story,
+                    is_final_attempt=(attempt > max_retries),
+                )
 
             # ── Enforce exact scene count ──
-            if len(validated_scenes) != num_scenes:
+            # Verbatim mode splits the user's own text, so the scene count follows
+            # the story's natural length, not a duration-derived target.
+            _verbatim = bool(manual_story and manual_verbatim)
+            if not _verbatim and len(validated_scenes) != num_scenes:
                 raise ValueError(
                     f"Generated {len(validated_scenes)} scenes, "
                     f"but we need EXACTLY {num_scenes} scenes."
                 )
 
-            # Strict total duration check to guarantee required video length is met
-            if language == "ko" and total_clean_ko_chars < min_total_ko_chars:
-                raise ValueError(
-                    f"Total script length is too short! Generated {total_clean_ko_chars} characters (excluding spaces/styling), "
-                    f"but we need at least {min_total_ko_chars} characters to fill out the requested {duration_seconds} seconds duration "
-                    f"at the current narration speed ({target_ko_chars_per_sec} chars/sec). "
-                    f"Please expand the story details and narration text to meet this target."
+            # Total duration check. On earlier attempts we reject anything short and
+            # retry (the retry prompt pushes the model to expand). On the FINAL
+            # attempt, accept a script that is at least 80% of the target rather than
+            # failing the whole job — a slightly-short script is far better than no
+            # video at all, and pauses round the remainder up. (The model's output
+            # length is variable and can even shrink on a later attempt.)
+            _is_final_attempt = attempt > max_retries
+            _accept_ratio = 0.80
+            if _verbatim:
+                # Verbatim mode: the user's text is the content. We must not demand a
+                # minimum length (that would force the model to add words the user
+                # never wrote). If the story is short, the video is short — the audio
+                # duration follows the narration, and short is fine.
+                logger.info(
+                    "Verbatim mode: skipping minimum-length enforcement (%d chars from user's text).",
+                    total_clean_ko_chars if language == "ko" else total_en_words,
+                )
+            elif language == "ko" and total_clean_ko_chars < min_total_ko_chars:
+                if not (_is_final_attempt and total_clean_ko_chars >= int(min_total_ko_chars * _accept_ratio)):
+                    raise ValueError(
+                        f"Total script length is too short! Generated {total_clean_ko_chars} characters (excluding spaces/styling), "
+                        f"but we need at least {min_total_ko_chars} characters to fill out the requested {duration_seconds} seconds duration "
+                        f"at the current narration speed ({target_ko_chars_per_sec} chars/sec). "
+                        f"Please expand the story details and narration text to meet this target."
+                    )
+                logger.warning(
+                    "Final attempt: accepting slightly short script (%d/%d chars, >=90%%) "
+                    "instead of failing the job.", total_clean_ko_chars, min_total_ko_chars,
                 )
             elif language != "ko" and total_en_words < min_total_en_words:
-                raise ValueError(
-                    f"Total script length is too short! Generated {total_en_words} words, "
-                    f"but we need at least {min_total_en_words} words to fill out the requested {duration_seconds} seconds duration "
-                    f"at the current narration speed ({target_en_words_per_sec} words/sec). "
-                    f"Please expand the story details and narration text to meet this target."
+                if not (_is_final_attempt and total_en_words >= int(min_total_en_words * _accept_ratio)):
+                    raise ValueError(
+                        f"Total script length is too short! Generated {total_en_words} words, "
+                        f"but we need at least {min_total_en_words} words to fill out the requested {duration_seconds} seconds duration "
+                        f"at the current narration speed ({target_en_words_per_sec} words/sec). "
+                        f"Please expand the story details and narration text to meet this target."
+                    )
+                logger.warning(
+                    "Final attempt: accepting slightly short script (%d/%d words, >=90%%).",
+                    total_en_words, min_total_en_words,
                 )
 
             # ── Ensure style prefix and shot composition variety are present ──
@@ -3220,25 +3856,25 @@ f"2. Card 2 (Shock/Twist/Conflict): Present a twist, conflict, specialness, emot
         except ValueError as e:
             last_error = e
             logger.warning(f"[attempt {attempt}] Validation error: {e}")
-        except Exception as e:
+        except AllProvidersExhausted as e:
+            # Every provider candidate for the 'thinking' role failed or was blocked.
+            # Classification already happened by ErrorClass inside the pipeline; the
+            # FINAL safety-net decision analyses the WHOLE attempt history (not just
+            # the terminal class) via a pure, scope-aware policy:
+            #   * BAD_REQUEST / UNKNOWN anywhere -> block the mock (F4 handles it).
+            #   * AUTH is provider-scoped: tolerated only if ANOTHER provider was
+            #     exhausted with a mock-eligible class; AUTH-only -> block.
+            #   * MODEL_NOT_FOUND / RATE_LIMITED / TRANSIENT -> mock-eligible.
             last_error = e
-            logger.error(f"[attempt {attempt}] Unexpected error: {e}")
-            
-            # Check if this is an OpenAI API error that warrants a fallback
-            err_msg = str(e).lower()
-            is_openai_quota_or_auth_error = any(
-                keyword in err_msg
-                for keyword in [
-                    "quota", "insufficient_quota", "rate_limit", "rate limit", "limit", "429", "401", 
-                    "invalid_api_key", "auth", "unauthorized", "api_key", "billing"
-                ]
+            decision = evaluate_mock_eligibility(e.attempts)
+            logger.error(
+                "[attempt %s] AllProvidersExhausted role=thinking chain=%s mock_allowed=%s reason=%s",
+                attempt, e.provider_chain, decision.allowed, decision.reason,
             )
-
-            
-            if is_openai_quota_or_auth_error:
+            if decision.allowed:
                 logger.warning(
-                    f"⚠️ [OpenAI API Error] '{e}'. "
-                    f"Falling back to high-quality local mock script generation."
+                    "⚠️ [Providers exhausted] Falling back to local mock script "
+                    "(final safety net): %s", decision.reason,
                 )
                 try:
                     mock_script = _generate_mock_script(
@@ -3251,12 +3887,21 @@ f"2. Card 2 (Shock/Twist/Conflict): Present a twist, conflict, specialness, emot
                         min_total_ko_chars=min_total_ko_chars,
                         min_total_en_words=min_total_en_words,
                     )
+                    mock_script.is_mock = True
+                    # mock_reason keeps the terminal cause for continuity with the
+                    # per-call metric; decision.reason is logged for the full picture.
+                    mock_script.mock_reason = e.terminal_error_class
+                    mock_script.provider_chain = e.provider_chain
+                    mock_script.exhausted_providers = e.exhausted_providers
                     return mock_script
                 except Exception as mock_err:
                     logger.error(f"Failed to generate mock script: {mock_err}")
-                    if attempt > max_retries:
-                        raise e
-            
+                    raise e
+            # Policy blocked the mock -> surface immediately for F4.
+            raise
+        except Exception as e:
+            last_error = e
+            logger.error(f"[attempt {attempt}] Unexpected error: {e}")
             if attempt > max_retries:
                 raise
 

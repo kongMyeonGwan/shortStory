@@ -13,6 +13,22 @@ secrets/
 backend/outputs/
 outputs/
 
+# Runtime logs
+*.log
+backend/log.txt
+backend/e2e_log.txt
+
+# Scratch / test media artifacts (not app assets under app/assets/)
+backend/test/
+backend/*.mp4
+backend/*.mp3
+backend/*.wav
+scratch_*.mp4
+# Generated video artifacts at repo root (build outputs, never commit)
+/*.mp4
+/*.mp3
+/*.wav
+
 # Build
 frontend/dist/
 

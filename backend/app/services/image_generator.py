@@ -40,13 +40,16 @@ def _extract_scene_meta_tags(image_prompt: str) -> tuple[str, str | None, str | 
     """
     import re
 
+    # The inner capture allows nested single-level [...] groups (e.g. life-stage
+    # labels like [AS_ADULT] embedded inside the tag). A naive '.+?\]' would stop at
+    # the first inner ']' and truncate the character list.
     characters_match = re.search(
-        r'\[CHARACTERS_IN_SCENE:\s*(.+?)\]',
+        r'\[CHARACTERS_IN_SCENE:\s*((?:[^\[\]]|\[[^\[\]]*\])*)\]',
         image_prompt,
         re.IGNORECASE
     )
     visual_state_match = re.search(
-        r'\[VISUAL_STATE:\s*(.+?)\]',
+        r'\[VISUAL_STATE:\s*((?:[^\[\]]|\[[^\[\]]*\])*)\]',
         image_prompt,
         re.IGNORECASE
     )
@@ -55,8 +58,8 @@ def _extract_scene_meta_tags(image_prompt: str) -> tuple[str, str | None, str | 
     visual_state = visual_state_match.group(1).strip() if visual_state_match else None
 
     # Remove meta-tags from the prompt (they are for internal use, not for DALL-E)
-    cleaned = re.sub(r'\[CHARACTERS_IN_SCENE:\s*.+?\]', '', image_prompt, flags=re.IGNORECASE)
-    cleaned = re.sub(r'\[VISUAL_STATE:\s*.+?\]', '', cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r'\[CHARACTERS_IN_SCENE:\s*(?:[^\[\]]|\[[^\[\]]*\])*\]', '', image_prompt, flags=re.IGNORECASE)
+    cleaned = re.sub(r'\[VISUAL_STATE:\s*(?:[^\[\]]|\[[^\[\]]*\])*\]', '', cleaned, flags=re.IGNORECASE)
     cleaned = cleaned.strip().rstrip(',').strip()
 
     return cleaned, characters_in_scene, visual_state
@@ -76,6 +79,34 @@ def _is_happy_prince_context(*parts: str | None) -> bool:
 def _mentions_swallow(*parts: str | None) -> bool:
     joined = " ".join(part or "" for part in parts).lower()
     return any(marker in joined for marker in ("제비", "swallow", "small bird", " bird", "새"))
+
+
+# Words that mean "many people / vessels in one frame" — a crowd/army/fleet scene.
+# Korean and English both, since prompts mix languages.
+_CROWD_MARKERS = (
+    "soldiers", "troops", "army", "armies", "warriors", "fleet", "ships", "vessels",
+    "warships", "panokseon", "panokseons", "crowd", "villagers", "peasants", "militia",
+    "cavalry", "infantry", "battalion", "sailors", "rowers", "oarsmen", "battle",
+    "병사", "병사들", "군사", "군대", "수군", "함대", "전선", "함선", "판옥선", "안택선",
+    "군중", "무리", "다수", "여러 명", "여러명", "떼", "왜군", "적군", "적선", "기병", "보병",
+)
+
+# Camera phrasings that force a tight single-subject frame — fatal for a crowd/fleet
+# scene (you get one soldier, one ship). We rewrite these to a wide establishing shot.
+_CLOSEUP_MARKERS = (
+    "close-up", "close up", "closeup", "extreme close", "macro shot",
+    "tight shot", "클로즈업", "얼굴 클로즈업", "근접",
+)
+
+
+def _mentions_crowd(*parts: str | None) -> bool:
+    joined = " ".join(part or "" for part in parts).lower()
+    return any(marker in joined for marker in _CROWD_MARKERS)
+
+
+def _prompt_has_closeup(*parts: str | None) -> bool:
+    joined = " ".join(part or "" for part in parts).lower()
+    return any(marker in joined for marker in _CLOSEUP_MARKERS)
 
 
 def apply_happy_prince_character_constraints(
@@ -610,6 +641,24 @@ async def build_image_vision_qa_report(
     visual_style: str | None = None,
 ) -> dict:
     """Run vision QA for generated scene images using ledger rows."""
+    # Zero-cost test mode: the images are local placeholders with no real scene
+    # content, so pixel-level vision QA is meaningless AND would call the paid vision
+    # model. Skip it (PASS) so the pipeline proceeds to video assembly.
+    if settings.use_mock_apis:
+        logger.info("[MOCK] skipping image vision QA (placeholder images) — %d scenes", len(scenes))
+        return {
+            "ruleset": get_profile(ruleset).ruleset,
+            "status": "PASS",
+            "results": [
+                {"status": "PASS", "scene_number": s.scene_number, "observed_state": {},
+                 "issues": [], "skipped": True, "reason": "USE_MOCK_APIS: placeholder image"}
+                for s in scenes
+            ],
+            "issues": [],
+            "total_scenes": len(scenes),
+            "mocked": True,
+        }
+
     state_by_scene = {
         int(row["scene_number"]): {**row.get("state", {}), "events": row.get("events", [])}
         for row in scene_state_ledger
@@ -645,13 +694,86 @@ async def build_image_vision_qa_report(
     }
 
 
+def _split_characters_in_scene(life_stage_label: str) -> list[str]:
+    """
+    Split a [CHARACTERS_IN_SCENE: ...] tag body into ONE segment per person.
+
+    A single scene can legitimately contain MULTIPLE distinct characters (e.g. a
+    mother AND her adult son in the same frame). The generator formats each person
+    as "AS_<LABEL> — <appearance>" and joins them, so the tag body can look like:
+
+        "AS_OLD_MOTHER — 70s, graying bob, AS_YOUNG_ADULT — 30s, black hair"
+
+    We detect a new person at every "AS_<LABEL>" token that is immediately followed
+    by a dash (— / – / -), which is how a person header is written. Generic
+    life-stage markers embedded INSIDE an appearance (e.g. a bracketed "[AS_ADULT]"
+    used as an age hint) are NOT followed by a dash and so are not treated as new
+    people.
+
+    Fallback for the dash-less form the model sometimes emits — a bare, comma-only
+    list of labels like "AS_ISUNSHIN, AS_SOLDIERS, AS_JAPANESE_SHIPS" (no dash, no
+    appearance): each comma-separated chunk that starts with an AS_ label is treated
+    as its own person, so crowds/enemies (soldiers, enemy troops) are not collapsed
+    into just the first character. This is what made 이순신 scenes render only the
+    admiral and drop the soldiers/Japanese forces.
+
+    Returns the list of per-person segments (each still starting with its AS_
+    header). If neither form yields multiple people, the whole label is returned as
+    a single segment.
+    """
+    import re
+
+    if not life_stage_label:
+        return []
+
+    # Preferred form: person headers = an AS_ token directly followed by a dash.
+    headers = [
+        m.start()
+        for m in re.finditer(r'\bAS_\w+\s*[-—–]', life_stage_label)
+    ]
+    if len(headers) > 1:
+        segments: list[str] = []
+        for idx, start in enumerate(headers):
+            end = headers[idx + 1] if idx + 1 < len(headers) else len(life_stage_label)
+            segment = life_stage_label[start:end].strip().rstrip(',').strip()
+            if segment:
+                segments.append(segment)
+        return segments
+
+    # Fallback form: no dash headers, but a comma-separated list of AS_ labels.
+    # Only split this way when EVERY non-empty chunk is a bare AS_ label (so we
+    # don't wrongly split "AS_X — a man, holding a sword" appearance text on its
+    # internal comma — that case already matched the dash branch above).
+    chunks = [c.strip() for c in life_stage_label.split(",") if c.strip()]
+    if len(chunks) > 1 and all(re.match(r'^\[?AS_\w+\]?$', c, re.IGNORECASE) for c in chunks):
+        return chunks
+
+    return [life_stage_label.strip()]
+
+
+def _stage_key_from_segment(segment: str) -> str | None:
+    """Return the person's [AS_XXX] key that begins a CHARACTERS_IN_SCENE segment."""
+    import re
+
+    embedded = re.match(r'\s*\[?(AS_\w+)\]?', segment, re.IGNORECASE)
+    if embedded:
+        return embedded.group(1)
+    fallback = segment.split('—')[0].split('–')[0].split('-')[0].strip().strip('[]').strip()
+    return fallback or None
+
+
 def _extract_life_stage_description(character_sheet: str, life_stage_label: str | None) -> str | None:
     """
-    Extract ONLY the description for a specific life stage from a character_sheet
-    that uses [AS_CHILD], [AS_YOUNG_MAN], [AS_OLD_MAN] labels.
+    Extract the character description(s) named by a [CHARACTERS_IN_SCENE: ...] tag
+    from a character_sheet that uses [AS_CHILD], [AS_MOTHER], [AS_OLD_MAN]… labels.
 
-    If the character_sheet doesn't use life stage labels, returns None
-    (caller should use full character_sheet as fallback).
+    Handles BOTH cases:
+      • one person in the scene  → returns that person's sheet description
+      • several people (e.g. mother + adult son) → returns every present person's
+        description joined with '; ', so no one is silently dropped.
+
+    If the character_sheet doesn't use life stage labels, or none of the named
+    labels resolve, returns None (caller falls back appropriately).
     """
     import re
 
@@ -663,20 +785,29 @@ def _extract_life_stage_description(character_sheet: str, life_stage_label: str 
     if not has_labels:
         return None
 
-    # Normalize the life_stage_label (e.g., "AS_YOUNG_MAN — 25-year-old..." → "AS_YOUNG_MAN")
-    stage_key = life_stage_label.split('—')[0].split('–')[0].strip()
-    # Remove brackets if present
-    stage_key = stage_key.strip('[]').strip()
+    descriptions: list[str] = []
+    for segment in _split_characters_in_scene(life_stage_label):
+        stage_key = _stage_key_from_segment(segment)
+        if not stage_key:
+            continue
+        # [AS_LABEL]: description  (until the next [AS_ header or end of string)
+        pattern = rf'\[{re.escape(stage_key)}\]:\s*(.+?)(?=\[AS_|\Z)'
+        match = re.search(pattern, character_sheet, re.IGNORECASE | re.DOTALL)
+        if match:
+            descriptions.append(match.group(1).strip().rstrip('.'))
+        else:
+            # The sheet has no matching entry for this person; keep the tag's own
+            # inline appearance so the person is still described rather than lost.
+            inline = segment.strip().rstrip('.')
+            if inline:
+                descriptions.append(inline)
 
-    # Find all [AS_XXX]: ... sections
-    # Pattern: [AS_LABEL]: description (until next [AS_ or end of string)
-    pattern = rf'\[{re.escape(stage_key)}\]:\s*(.+?)(?=\[AS_|\Z)'
-    match = re.search(pattern, character_sheet, re.IGNORECASE | re.DOTALL)
-
-    if match:
-        return match.group(1).strip().rstrip('.')
-
-    return None
+    if not descriptions:
+        return None
+    # De-duplicate while preserving order (same person may be tagged twice).
+    seen: set[str] = set()
+    unique = [d for d in descriptions if not (d in seen or seen.add(d))]
+    return '; '.join(unique)
 
 
 async def generate_single_image(
@@ -705,6 +836,15 @@ async def generate_single_image(
         Path to the saved image file
     """
     import re
+
+    # Zero-cost test mode: skip the paid image API entirely and emit a local
+    # placeholder. The prompt trace is still written so downstream vision QA (which
+    # reads <stem>_final_prompt.txt) has its input; only the network call is faked.
+    if settings.use_mock_apis:
+        await _generate_mock_scene_image(scene, output_path)
+        _write_final_image_prompt_trace(output_path, f"[MOCK] scene {scene.scene_number}: {scene.image_prompt or ''}")
+        logger.info(f"[MOCK] scene {scene.scene_number} placeholder image → {output_path}")
+        return output_path
 
     # 1. Extract meta-tags from image_prompt
     raw_prompt = scene.image_prompt
@@ -735,28 +875,41 @@ async def generate_single_image(
     # 3. Determine the character context to append
     # Priority: scene meta-tag life stage > full character_sheet (backward compat)
     scene_character_context = None
+    # Person segmentation is also read later by the crowd-composition check, so
+    # default it here for the paths that don't populate it below.
+    person_segments = _split_characters_in_scene(characters_in_scene) if characters_in_scene else []
+    multi_character = len(person_segments) > 1
 
     if characters_in_scene and character_sheet:
-        # Try to extract ONLY the specific life stage from character_sheet
+        # A scene can contain MULTIPLE distinct characters (e.g. mother + adult son).
+        # Count the person-headers so the directive matches: "show ONLY this one"
+        # is correct for a solo scene but WRONG for a multi-person scene (it makes
+        # the model drop everyone but the first person — the cause of a man turning
+        # into just the woman in a two-person frame).
+
+        # Try to extract the specific life stage(s) from character_sheet
         stage_desc = _extract_life_stage_description(character_sheet, characters_in_scene)
-        if stage_desc:
+        chosen_desc = stage_desc or characters_in_scene
+
+        if multi_character:
             scene_character_context = (
-                f"Character in this scene: {stage_desc}. "
-                f"IMPORTANT: Show ONLY this character at this specific age. "
-                f"Do NOT show any other age version of this character."
-            )
-            logger.info(
-                f"Scene {scene.scene_number}: Using life-stage-specific character context "
-                f"instead of full character_sheet"
+                f"Characters in this scene (draw ALL of them, each as a separate person): {chosen_desc}. "
+                f"IMPORTANT: This scene contains {len(person_segments)} distinct characters — "
+                f"render every one of them together in the frame with their described gender, age, and appearance. "
+                f"Do NOT merge them into one person, do NOT omit any of them, and do NOT change anyone's gender or age. "
+                f"Show each character at the specific age described for them; do NOT show any other age version of a character."
             )
         else:
-            # Meta-tag exists but couldn't extract stage from sheet;
-            # use the meta-tag's own description
             scene_character_context = (
-                f"Character in this scene: {characters_in_scene}. "
+                f"Character in this scene: {chosen_desc}. "
                 f"IMPORTANT: Show ONLY this character at this specific age. "
                 f"Do NOT show any other age version of this character."
             )
+        logger.info(
+            f"Scene {scene.scene_number}: character context for {len(person_segments)} "
+            f"character(s){' (multi-character scene)' if multi_character else ''}"
+            f"{'' if stage_desc else ' — using tag appearance (no sheet match)'}"
+        )
     elif character_sheet:
         # No meta-tags (backward compatibility) — use full character_sheet
         # Check if character_sheet has life stage labels
@@ -796,16 +949,22 @@ async def generate_single_image(
             ]
         )
         if is_animation:
+            # Aim for a polished feature-film look (rich detail, real materials,
+            # cinematic light) rather than a flat/"cute simplified" cartoon — the
+            # latter reads as low quality. Keep expressive stylized characters but
+            # with detailed surfaces and dramatic lighting.
             style_prefix = (
-                "A stylized 3D digital cartoon animation style render. "
-                "All characters and backgrounds must be drawn in a consistent, cute 3D cartoon style with large expressive cartoon eyes, smooth simplified skin, and stylized features. "
+                "A premium cinematic 3D animated feature-film render, in the polished style of a modern Pixar/Disney theatrical film. "
+                "Highly detailed, richly textured surfaces (metal, cloth, skin, hair strands), physically-based materials, "
+                "soft volumetric lighting, subsurface scattering, cinematic depth of field, intricate background detail. "
+                "Characters are expressive and stylized but rendered with fine detail — NOT flat, NOT oversimplified, NOT a cheap cartoon. "
             )
             style_suffix = (
-                "Ultra high quality, cinematic lighting, 9:16 vertical format, "
-                "dramatic composition, vibrant colors, 3D render, digital art, stylized illustration. "
-                "IMPORTANT style restriction: This MUST be a stylized 3D digital animation render. "
-                "Do NOT draw a realistic photo, do NOT use photorealism, do NOT render as a real person. "
-                "Keep a consistent, beautiful 3D cartoon style across all characters of all ages."
+                "Masterpiece quality, ultra-detailed, cinematic dramatic lighting, golden-hour glow, volumetric light rays, "
+                "sharp focus, 8k, professional 3D render, 9:16 vertical format, vibrant yet natural colors, rich shading and highlights. "
+                "IMPORTANT style restriction: This MUST be a high-end cinematic 3D animated render, richly detailed like a theatrical animated film. "
+                "Do NOT make it flat, simple, or a low-detail cartoon; do NOT use photorealism of a real person; do NOT render as a real photograph. "
+                "Keep a consistent, beautiful, detailed 3D animated-film style across all characters and scenes."
             )
         else:
             style_prefix = (
@@ -837,6 +996,43 @@ async def generate_single_image(
         for event in (scene_state or {}).get("events", [])
         if isinstance(event, dict)
     }
+
+    # Crowd / army / fleet camera correction. A scene whose text calls for many
+    # soldiers or many ships (e.g. 이순신's 13 panokseons) but ALSO carries a
+    # "close-up" camera instruction renders as a single figure or a single ship,
+    # because a tight frame physically cannot hold a crowd. When we detect a crowd
+    # scene, we force a wide establishing shot and explicitly demand MULTIPLE
+    # figures/vessels filling the frame, at high priority so it overrides the
+    # draft's close-up wording. (Image models can't count exactly, so we ask for
+    # "many / a large group / a fleet" rather than a precise number.)
+    crowd_scene = (
+        _mentions_crowd(sanitized_prompt, continuity_prompt, characters_in_scene)
+        or (multi_character and len(person_segments) >= 2)
+    )
+    if crowd_scene:
+        directive = (
+            "Mandatory crowd/army/fleet composition contract: this is a WIDE "
+            "establishing shot (or bird's-eye wide shot), NOT a close-up. Do NOT "
+            "frame a single face or a single figure. The frame MUST clearly show "
+            "MULTIPLE distinct people (a large group / many soldiers) and, if the "
+            "scene involves boats or ships, MULTIPLE separate vessels forming a "
+            "fleet spread across the water — many ships, not one. Fill the frame "
+            "with the crowd/fleet as the main subject; the hero may be present but "
+            "must NOT be the only thing visible. Keep every figure at a consistent "
+            "small-to-medium scale so many of them fit in one wide frame."
+        )
+        if _prompt_has_closeup(sanitized_prompt):
+            directive += (
+                " Override any 'close-up', 'macro', or 'tight shot' wording elsewhere "
+                "in this prompt: ignore it and use a wide shot instead."
+            )
+        prompt_sources.append(PromptSource("Crowd Composition Contract", 9, directive))
+        logger.info(
+            "Scene %s: crowd/fleet scene detected — forcing wide shot%s",
+            scene.scene_number,
+            " (overriding close-up)" if _prompt_has_closeup(sanitized_prompt) else "",
+        )
+
     if _is_happy_prince_context(sanitized_prompt, continuity_prompt, character_sheet):
         prompt_sources.append(PromptSource(
             "Happy Prince Sword Continuity Contract",
@@ -905,6 +1101,49 @@ async def generate_single_image(
             build_happy_prince_canonical_context(contract_state, " ".join([sanitized_prompt, character_sheet or ""])),
         ))
 
+    # Language of any in-image lettering must be Korean, never English. Diffusion
+    # models otherwise default to English signage/book pages/banners — wrong for a
+    # Korean short (esp. historical/Joseon settings). We do NOT forbid text
+    # outright (user wants Korean where writing would naturally appear); we forbid
+    # ENGLISH and steer any writing to Korean hangul (or hanja for historical
+    # scenes). Note: image models render CJK poorly, so incidental writing should
+    # stay small/background rather than a large legible focal sign.
+    prompt_sources.append(PromptSource(
+        "Language Constraint",
+        75,
+        "STRICT language constraint for any writing in the image: absolutely NO "
+        "English text and no Latin-alphabet letters or Roman words anywhere. If the "
+        "scene naturally contains writing (books, scrolls, signs, banners, documents, "
+        "plaques), it MUST be written in KOREAN hangul (한글) — or classical Chinese "
+        "characters (한자/漢字) for a historical Joseon-era setting, which is also "
+        "acceptable. Never render English words, English titles, or English captions. "
+        "Keep any incidental writing small and in the background rather than as a "
+        "large focal sign, and prefer minimal wording.",
+    ))
+
+    # Keep character age/body-type faithful to the script REGARDLESS of visual
+    # style. Storybook / "children's book" / cute-cartoon styles otherwise pull
+    # every character toward child-like proportions (big head, round face, small
+    # body), so a "late-20s scholar" gets drawn as a little kid. The style must
+    # govern rendering technique (linework, palette, texture) ONLY — never the
+    # character's apparent age. Priority 65 keeps it above the style suffix (80)
+    # so the age rule is stated after the style, i.e. it is not overridden by the
+    # "cute/children's" wording.
+    prompt_sources.append(PromptSource(
+        "Character Age Fidelity",
+        65,
+        "CRITICAL age fidelity rule: the visual style controls ONLY the drawing "
+        "technique (linework, brush, palette, texture) — it must NEVER change a "
+        "character's apparent age or body proportions. Render every character at "
+        "the EXACT age stated for them in this prompt. An adult must be drawn as a "
+        "full-grown adult with adult body proportions, adult facial structure, and "
+        "adult height — NOT as a child, NOT cute-chibi, NOT with a big head and "
+        "small body. If the character is described as a scholar / adult / a person "
+        "in their 20s/30s/40s or older, they MUST look like an adult of that age. "
+        "Do not infantilize adult characters even in a storybook or children's-book "
+        "illustration style.",
+    ))
+
     prompt_sources.append(PromptSource("Style Prompt", 80, style_suffix))
     prompt = merge_prompt_sources(prompt_sources)
     prompt = resolve_prompt_conflicts(prompt, contract_state)
@@ -921,8 +1160,8 @@ async def generate_single_image(
                 model=settings.image_model,
                 prompt=prompt,
                 n=1,
-                size="1024x1792",  # Native 9:16 portrait
-                quality="low",
+                size="1024x1536",  # tallest portrait size supported by gpt-image-1
+                quality=settings.image_quality,
             )
             image_data = response.data[0]
 
@@ -938,20 +1177,103 @@ async def generate_single_image(
             break
         except Exception as e:
             err_msg = str(e).lower()
-            # If it's a content policy/safety block, don't waste time retrying
-            is_policy_violation = "policy" in err_msg or "safety" in err_msg or "violat" in err_msg
-            if is_policy_violation or attempt == max_retries:
-                logger.error(f"Image generation/download failed for scene {scene.scene_number} on attempt {attempt}: {e}")
+
+            # Billing/quota exhaustion is an ACCOUNT-level, non-transient condition:
+            # every scene will fail identically and no amount of retrying will help.
+            # Fail fast with a clear, actionable message instead of burning through
+            # exponential-backoff retries per scene and then surfacing a misleading
+            # "no reusable fallback" error that hides the real cause.
+            is_billing_error = (
+                "billing_hard_limit_reached" in err_msg
+                or "billing hard limit" in err_msg
+                or "billing_limit" in err_msg
+                or "insufficient_quota" in err_msg
+                or "exceeded your current quota" in err_msg
+            )
+            if is_billing_error:
+                logger.error(
+                    "Image generation for scene %s hit an OpenAI billing/quota limit — "
+                    "aborting without retry (account-level, non-recoverable): %s",
+                    scene.scene_number, e,
+                )
+                raise RuntimeError(
+                    "OpenAI 이미지 생성 청구 한도(billing hard limit)에 도달했습니다. "
+                    "OpenAI 계정의 결제/사용량 한도를 확인·상향한 뒤 다시 시도하세요. "
+                    f"(scene {scene.scene_number}, 원본 오류: {e})"
+                ) from e
+
+            # gpt-image output moderation (moderation_stage=output, categories=['other'])
+            # is a PROBABILISTIC false positive: measured ~0% over 60 calls of the
+            # very prompts that had been blocked in a job. So we RETRY it (a fresh
+            # generation of the same prompt almost always passes) instead of failing
+            # immediately. Only if it keeps getting blocked across all attempts do we
+            # treat it as a genuine violation and surface it.
+            is_moderation_block = (
+                "moderation_blocked" in err_msg
+                or "safety system" in err_msg
+                or "content policy" in err_msg
+                or "content_policy" in err_msg
+            )
+            if attempt == max_retries:
+                logger.error(
+                    f"Image generation/download failed for scene {scene.scene_number} "
+                    f"after {attempt} attempts (last error): {e}"
+                )
                 raise e
 
-            delay = base_delay * (2 ** (attempt - 1))
+            # Moderation false positives don't need a long backoff (they aren't a
+            # server-load signal); retry quickly. Other errors keep exponential backoff.
+            delay = 0.5 if is_moderation_block else base_delay * (2 ** (attempt - 1))
+            reason = "moderation false-positive" if is_moderation_block else "error"
             logger.warning(
-                f"Image generation/download failed for scene {scene.scene_number} on attempt {attempt} (retrying in {delay:.1f}s): {e}"
+                f"Image generation for scene {scene.scene_number} hit a {reason} on "
+                f"attempt {attempt}/{max_retries} (retrying in {delay:.1f}s): {e}"
             )
             await asyncio.sleep(delay)
 
     logger.info(f"Saved scene {scene.scene_number} image → {output_path}")
     return output_path
+
+
+async def _generate_mock_scene_image(scene: ScriptScene, path: Path) -> None:
+    """Zero-cost placeholder image for USE_MOCK_APIS test runs.
+
+    A solid vertical frame with the scene number burned in, so a generated video is
+    still watchable/orderable without calling the paid image API. Deterministic per
+    scene (hue derived from scene number) so scenes look distinct.
+    """
+    from app.utils.ffmpeg_helpers import get_ffmpeg_path
+    import subprocess
+
+    ffmpeg = get_ffmpeg_path()
+    # Distinct-ish background per scene (cycle through a few dark tones).
+    palette = ["0x1E1E2E", "0x2E1E28", "0x1E2E28", "0x28281E", "0x1E2838", "0x2A1E32"]
+    color = palette[(scene.scene_number - 1) % len(palette)]
+    label = f"MOCK  SCENE {scene.scene_number:02d}"
+    cmd = [
+        ffmpeg, "-y",
+        "-f", "lavfi",
+        "-i", f"color=color={color}:size={settings.video_width}x{settings.video_height}",
+        "-vf", (
+            f"drawtext=text='{label}':fontcolor=white:fontsize=90:"
+            "x=(w-text_w)/2:y=(h-text_h)/2"
+        ),
+        "-frames:v", "1",
+        str(path),
+    ]
+
+    def _sync_run():
+        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    res = await asyncio.to_thread(_sync_run)
+    if res.returncode != 0:
+        # drawtext needs a font; if it fails (e.g. no default font), fall back to a
+        # plain solid frame so the pipeline still gets a valid image.
+        logger.warning(
+            "[MOCK] drawtext placeholder failed for scene %s (%s); using solid color",
+            scene.scene_number, res.stderr.decode("utf-8", errors="replace")[-200:],
+        )
+        await _generate_fallback_image(path)
 
 
 async def _generate_fallback_image(path: Path) -> None:
@@ -1022,25 +1344,49 @@ async def generate_scene_images(
             except Exception as e:
                 logger.error(f"Failed to generate image for scene {scene.scene_number} via OpenAI: {e}")
 
-                # Try fallback: copy previous scene's image
+                # Account-level billing/quota exhaustion cannot be recovered by falling
+                # back to a previous scene (every scene fails identically, so there is no
+                # good previous image to reuse). Re-raise the clear cause immediately
+                # rather than emitting a misleading "no reusable fallback" message.
+                if "billing" in str(e).lower() or "quota" in str(e).lower():
+                    raise
+
+                # Scene 1 is the hook frame — a blank/solid-colour placeholder there
+                # ruins the video. Do NOT silently degrade it: fail loudly so the job
+                # is flagged (and F4's retry/isolation can act), with the cause logged.
+                if scene.scene_number == 1:
+                    logger.error(
+                        "Scene 1 (hook) image could not be generated — failing the job "
+                        "instead of emitting a placeholder. cause=%s: %s",
+                        type(e).__name__, e,
+                    )
+                    raise RuntimeError(
+                        f"Scene 1 (hook) image generation failed: {type(e).__name__}: {e}"
+                    ) from e
+
+                # Later scenes: reuse the previous scene's image rather than a solid
+                # colour, so the video still reads as continuous.
                 fallback_success = False
-                if scene.scene_number > 1:
-                    prev_path = images_dir / f"scene_{scene.scene_number - 1:02d}.png"
-                    if prev_path.exists() and prev_path.stat().st_size > 0:
-                        try:
-                            import shutil
-                            shutil.copy(prev_path, path)
-                            logger.info(f"Copied image from previous scene ({prev_path.name}) to {path.name} as fallback")
-                            fallback_success = True
-                        except Exception as copy_err:
-                            logger.error(f"Failed to copy previous scene image: {copy_err}")
+                prev_path = images_dir / f"scene_{scene.scene_number - 1:02d}.png"
+                if prev_path.exists() and prev_path.stat().st_size > 0:
+                    try:
+                        import shutil
+                        shutil.copy(prev_path, path)
+                        logger.info(f"Copied image from previous scene ({prev_path.name}) to {path.name} as fallback")
+                        fallback_success = True
+                    except Exception as copy_err:
+                        logger.error(f"Failed to copy previous scene image: {copy_err}")
 
                 if not fallback_success:
-                    try:
-                        await _generate_fallback_image(path)
-                    except Exception as fallback_err:
-                        logger.error(f"Failed to generate color fallback image: {fallback_err}")
-                        raise RuntimeError(f"All image fallback strategies failed for scene {scene.scene_number}") from e
+                    logger.error(
+                        "No usable image for scene %s and no previous scene to reuse — "
+                        "failing the job. cause=%s: %s",
+                        scene.scene_number, type(e).__name__, e,
+                    )
+                    raise RuntimeError(
+                        f"Image generation failed for scene {scene.scene_number} "
+                        f"with no reusable fallback: {type(e).__name__}: {e}"
+                    ) from e
 
                 result = path
 
