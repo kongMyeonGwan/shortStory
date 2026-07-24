@@ -19,6 +19,8 @@ from sse_starlette.sse import EventSourceResponse
 
 from app.models import GenerateRequest, ImagesGenerateRequest
 from app.services.pipeline import run_pipeline, run_pipeline_from_json
+from app.services.longform_pipeline import run_longform_pipeline
+from app.services.manual_pipeline import run_manual_images_phase, run_manual_render_phase
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +110,103 @@ async def stream_generation(request: StreamGenerateRequest, req: Request):
             }
 
     return EventSourceResponse(event_generator())
+
+
+@router.post("/longform/stream")
+async def stream_longform_generation(request: StreamGenerateRequest, req: Request):
+    """Start the SEPARATE longform (horizontal, image-reuse) pipeline via SSE.
+
+    Uses the same request body as shortform but routes to run_longform_pipeline,
+    which renders 16:9, reuses a small image pool, skips per-scene vision QA, and
+    uses demuxer concat. The shortform /stream endpoint is untouched.
+    """
+    logger.info(
+        f"Starting LONGFORM generation: topic='{request.topic}', "
+        f"lang={request.language}, dur={request.duration_seconds}s, "
+        f"voice={request.voice_id or 'default'}, style={request.visual_style or 'default'}"
+    )
+
+    gen_request = GenerateRequest(
+        topic=request.topic,
+        language=request.language,
+        duration_seconds=request.duration_seconds,
+        bgm_name=request.bgm_name,
+        use_crossfade=False,  # longform always uses demuxer concat
+        crossfade_duration=request.crossfade_duration,
+        visual_style=request.visual_style,
+        voice_speed_factor=request.voice_speed_factor,
+        bypass_validation=request.bypass_validation,
+        story=request.story,
+        story_profile=request.story_profile,
+        manual_verbatim=request.manual_verbatim,
+    )
+
+    async def event_generator():
+        async for event in run_longform_pipeline(gen_request, voice_id=request.voice_id):
+            if await req.is_disconnected():
+                logger.info("Client disconnected, stopping longform stream")
+                break
+            yield {"event": "progress", "data": event.model_dump_json()}
+
+    return EventSourceResponse(event_generator())
+
+
+# ── Shortform SEMI-AUTO (manual image-to-video) — two-phase ──────────────
+class ManualRenderRequest(BaseModel):
+    job_id: str = Field(..., description="Job id returned by the manual images phase")
+    selections: list[dict] = Field(
+        default_factory=list,
+        description="Scenes to animate: [{scene_number, motion_prompt?}]",
+    )
+    voice_id: Optional[str] = Field(default=None, description="ElevenLabs voice ID")
+
+
+@router.post("/manual/images")
+async def stream_manual_images(request: StreamGenerateRequest, req: Request):
+    """Manual mode PHASE 1: script + images, then pause for scene selection (SSE)."""
+    logger.info(f"Manual images phase: topic='{request.topic}', dur={request.duration_seconds}s")
+    gen_request = GenerateRequest(
+        topic=request.topic,
+        language=request.language,
+        duration_seconds=request.duration_seconds,
+        bgm_name=request.bgm_name,
+        use_crossfade=request.use_crossfade,
+        crossfade_duration=request.crossfade_duration,
+        visual_style=request.visual_style,
+        voice_speed_factor=request.voice_speed_factor,
+        bypass_validation=request.bypass_validation,
+        story=request.story,
+        story_profile=request.story_profile,
+        manual_verbatim=request.manual_verbatim,
+    )
+
+    async def event_generator():
+        async for event in run_manual_images_phase(gen_request, voice_id=request.voice_id):
+            if await req.is_disconnected():
+                logger.info("Client disconnected, stopping manual images stream")
+                break
+            yield {"event": "progress", "data": event.model_dump_json()}
+
+    return EventSourceResponse(event_generator())
+
+
+@router.post("/manual/render")
+async def stream_manual_render(request: ManualRenderRequest, req: Request):
+    """Manual mode PHASE 2: animate selected scenes + render final video (SSE)."""
+    logger.info(f"Manual render phase: job={request.job_id}, selected={len(request.selections)} scenes")
+
+    async def event_generator():
+        async for event in run_manual_render_phase(
+            job_id=request.job_id, selections=request.selections, voice_id=request.voice_id
+        ):
+            if await req.is_disconnected():
+                logger.info("Client disconnected, stopping manual render stream")
+                break
+            yield {"event": "progress", "data": event.model_dump_json()}
+
+    return EventSourceResponse(event_generator())
+
+
 async def _background_pipeline_worker(job_id: str, request: GenerateRequest, voice_id: Optional[str]):
     from app.services.pipeline import jobs
     try:

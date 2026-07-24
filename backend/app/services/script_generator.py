@@ -19,6 +19,8 @@ from typing import Optional
 
 from openai import AsyncOpenAI
 
+from pathlib import Path
+
 from app.config import settings
 from app.models import Script, ScriptScene, StoryStructure, StoryEvent
 from app.services.duration_scaling_engine import calculate_target_scene_count, concise_blueprint_for_prompt
@@ -27,6 +29,36 @@ from app.services.story_continuity import extract_story_events, HAPPY_PRINCE_RUL
 from app.utils.ffmpeg_helpers import has_incomplete_korean_ending, has_invalid_korean_phrase, sanitize_subtitle_card_text
 
 logger = logging.getLogger(__name__)
+
+# Repo root holds the human-authored authoring specs SHORT.md / LONGFORM.md that
+# the user maintains. They are injected into the script-generation system prompt so
+# generation follows those rules (shortform → SHORT.md, longform → LONGFORM.md).
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_SPEC_DOC_CACHE: dict[str, str] = {}
+
+
+def load_spec_document(filename: str) -> str:
+    """Load and cache a top-level authoring spec (SHORT.md / LONGFORM.md).
+
+    Returns "" if the file is missing so generation degrades gracefully to the
+    built-in prompt rather than failing.
+    """
+    if filename in _SPEC_DOC_CACHE:
+        return _SPEC_DOC_CACHE[filename]
+    text = ""
+    for base in (_REPO_ROOT, Path.cwd(), Path.cwd().parent):
+        candidate = base / filename
+        if candidate.exists():
+            try:
+                text = candidate.read_text(encoding="utf-8").strip()
+                logger.info("Loaded authoring spec %s (%d chars) from %s", filename, len(text), candidate)
+                break
+            except Exception as exc:
+                logger.warning("Failed to read authoring spec %s at %s: %s", filename, candidate, exc)
+    if not text:
+        logger.warning("Authoring spec %s not found; falling back to built-in prompt only", filename)
+    _SPEC_DOC_CACHE[filename] = text
+    return text
 
 client = AsyncOpenAI(api_key=settings.openai_api_key)
 
@@ -3161,9 +3193,14 @@ async def generate_script(
     bypass_validation: bool = False,
     story_blueprint: Optional[dict] = None,
     manual_verbatim: bool = False,
+    spec_document: Optional[str] = None,
 ) -> Script:
     """
     Generate a structured short-form video script from a topic.
+
+    spec_document: optional authoring-spec text (SHORT.md for shortform,
+    LONGFORM.md for longform) injected into the system prompt as authoritative
+    reference rules on top of the built-in prompt.
 
     Args:
         topic:            Video topic / keyword
@@ -3437,10 +3474,24 @@ f"2. Card 2 (Shock/Twist/Conflict): Present a twist, conflict, specialness, emot
             f"• Return ONLY valid JSON — no extra text."
         )
 
+    # Prepend the user-authored spec (SHORT.md / LONGFORM.md) to the system prompt
+    # as authoritative reference rules. It leads so the model reads the format
+    # contract first; the built-in SYSTEM_PROMPT still applies underneath.
+    system_content = SYSTEM_PROMPT
+    if spec_document:
+        system_content = (
+            "다음은 이 영상 형식의 최우선 작성 규칙 문서다. 이 규칙을 최우선으로 따른다.\n"
+            "=== 작성 규칙 문서 시작 ===\n"
+            f"{spec_document}\n"
+            "=== 작성 규칙 문서 끝 ===\n\n"
+            "아래는 추가 시스템 지침이다(위 규칙과 충돌하면 위 문서를 우선한다).\n\n"
+            + SYSTEM_PROMPT
+        )
+
     last_error: Optional[Exception] = None
     last_raw_response: Optional[str] = None
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": system_content},
         {"role": "user", "content": user_prompt},
     ]
 

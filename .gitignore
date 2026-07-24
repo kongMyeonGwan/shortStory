@@ -23,6 +23,7 @@ backend/test/
 backend/*.mp4
 backend/*.mp3
 backend/*.wav
+backend/*.ass
 scratch_*.mp4
 # Generated video artifacts at repo root (build outputs, never commit)
 /*.mp4

@@ -99,6 +99,15 @@ def validate_event_dependency_graph(
                 ))
             continue
         if target_pos < source_pos:
+            # Hook exemption: scene 1 is, by shortform design, a non-chronological
+            # TEASER that previews a later/climactic beat (SHORT.md: "결과·충격·비밀을
+            # 먼저 보여주는 후킹"). So a dependent event appearing at the hook (scene 1)
+            # ahead of its prerequisite is intended storytelling, not a broken causal
+            # order — e.g. Peter's story opening on the cock crow, then telling the
+            # denials. The body (scenes 2+) is still validated normally.
+            if target_pos <= 1:
+                satisfied += 1
+                continue
             issues.append(_issue(
                 "event_dependency_order_broken",
                 "A dependent event appears before its prerequisite",

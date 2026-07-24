@@ -20,7 +20,7 @@ from typing import AsyncGenerator, Optional
 
 from app.config import settings
 from app.models import GenerateRequest, Script, JobStep, SSEEvent
-from app.services.script_generator import generate_script, analyze_topic_essence, extract_story_structure, ai_client
+from app.services.script_generator import generate_script, analyze_topic_essence, extract_story_structure, ai_client, load_spec_document
 from app.services.callback_qa import build_callback_qa_report
 from app.services.emotion_qa import build_emotion_qa_report
 from app.services.symbol_visual_consistency_qa import build_symbol_visual_consistency_report
@@ -794,6 +794,7 @@ async def run_pipeline(
             manual_story=request.story,
             manual_verbatim=getattr(request, "manual_verbatim", False),
             story_blueprint=story_blueprint,
+            spec_document=load_spec_document("SHORT.md"),
         )
 
         # Verbatim manual mode splits the user's own text, so the resulting scene

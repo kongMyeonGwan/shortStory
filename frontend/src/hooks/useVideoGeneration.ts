@@ -17,7 +17,10 @@ export function useVideoGeneration() {
   const [state, setState] = useState<PipelineState>(INITIAL_STATE);
   const abortRef = useRef<AbortController | null>(null);
 
-  const startGeneration = useCallback(async (request: GenerateRequest) => {
+  const startGeneration = useCallback(async (
+    request: GenerateRequest,
+    endpoint: string = '/api/generate/stream',
+  ) => {
     // Abort any in-flight request
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -32,7 +35,7 @@ export function useVideoGeneration() {
     });
 
     try {
-      const response = await fetch('/api/generate/stream', {
+      const response = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(request),
@@ -105,7 +108,7 @@ export function useVideoGeneration() {
                   startGeneration({
                     ...request,
                     bypass_validation: true,
-                  });
+                  }, endpoint);
                 } else {
                   reset();
                 }

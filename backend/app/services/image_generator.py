@@ -810,6 +810,62 @@ def _extract_life_stage_description(character_sheet: str, life_stage_label: str 
     return '; '.join(unique)
 
 
+# Style keywords whose native look is soft/painterly. These get a much lighter
+# sharpen so post-processing does NOT re-introduce the hard digital edges the
+# soft styles (watercolor/storybook/oil) are specifically chosen to avoid.
+_SOFT_STYLE_MARKERS = (
+    "storybook", "watercolor", "수채", "little_prince", "fairytale", "ghibli",
+    "oil_painting", "유화", "korean_picture_book", "picture_book", "childrens_book",
+    "european_fairytale", "illustrated_novel", "renaissance", "vintage",
+)
+
+
+def _postprocess_image(path: Path, visual_style: str | None) -> None:
+    """Upscale + gentle sharpen a finished PNG in place to improve perceived
+    sharpness of the medium-tier render before it reaches the video encoder.
+
+    Supersampling (upscale above the 1080x1920 video target, then let ffmpeg
+    downscale during compose) plus a mild unsharp mask crisps edges and reduces
+    aliasing WITHOUT changing the art direction or paying for a higher quality
+    tier. Soft/painterly styles get a lighter unsharp so their look is kept.
+
+    Best-effort and non-fatal: any failure leaves the original image untouched.
+    """
+    if not settings.image_postprocess:
+        return
+    try:
+        from PIL import Image, ImageFilter
+    except Exception as e:  # Pillow not installed → silently keep original
+        logger.warning("Pillow unavailable; skipping image post-process: %s", e)
+        return
+    try:
+        with Image.open(path) as im:
+            im = im.convert("RGB")
+            scale = settings.image_postprocess_scale
+            if scale and scale > 1.0:
+                im = im.resize(
+                    (int(im.width * scale), int(im.height * scale)),
+                    Image.LANCZOS,
+                )
+            style_lower = (visual_style or "").lower()
+            is_soft = any(m in style_lower for m in _SOFT_STYLE_MARKERS)
+            # Gentle for soft styles; a bit stronger for crisp styles (anime,
+            # webtoon, cinematic) that tolerate — and benefit from — more edge contrast.
+            unsharp = (
+                ImageFilter.UnsharpMask(radius=1.5, percent=45, threshold=3)
+                if is_soft
+                else ImageFilter.UnsharpMask(radius=2.0, percent=100, threshold=3)
+            )
+            im = im.filter(unsharp)
+            im.save(path, format="PNG")
+        logger.info(
+            "Post-processed image (scale=%s, soft_style=%s): %s",
+            scale, is_soft, path.name,
+        )
+    except Exception as e:
+        logger.warning("Image post-process failed (keeping original): %s", e)
+
+
 async def generate_single_image(
     scene: ScriptScene,
     output_path: Path,
@@ -817,6 +873,7 @@ async def generate_single_image(
     visual_style: Optional[str] = None,
     continuity_prompt: Optional[str] = None,
     scene_state: Optional[dict] = None,
+    image_size: str = "1024x1536",
 ) -> Path:
     """
     Generate a single image for one scene.
@@ -1111,14 +1168,9 @@ async def generate_single_image(
     prompt_sources.append(PromptSource(
         "Language Constraint",
         75,
-        "STRICT language constraint for any writing in the image: absolutely NO "
-        "English text and no Latin-alphabet letters or Roman words anywhere. If the "
-        "scene naturally contains writing (books, scrolls, signs, banners, documents, "
-        "plaques), it MUST be written in KOREAN hangul (한글) — or classical Chinese "
-        "characters (한자/漢字) for a historical Joseon-era setting, which is also "
-        "acceptable. Never render English words, English titles, or English captions. "
-        "Keep any incidental writing small and in the background rather than as a "
-        "large focal sign, and prefer minimal wording.",
+        "Any writing in the image (books, signs, banners, documents) must be Korean "
+        "hangul (한글) — or hanja (漢字) for a Joseon-era setting — never English or "
+        "Latin letters. Keep any writing small and incidental, not a large focal sign.",
     ))
 
     # Keep character age/body-type faithful to the script REGARDLESS of visual
@@ -1132,16 +1184,10 @@ async def generate_single_image(
     prompt_sources.append(PromptSource(
         "Character Age Fidelity",
         65,
-        "CRITICAL age fidelity rule: the visual style controls ONLY the drawing "
-        "technique (linework, brush, palette, texture) — it must NEVER change a "
-        "character's apparent age or body proportions. Render every character at "
-        "the EXACT age stated for them in this prompt. An adult must be drawn as a "
-        "full-grown adult with adult body proportions, adult facial structure, and "
-        "adult height — NOT as a child, NOT cute-chibi, NOT with a big head and "
-        "small body. If the character is described as a scholar / adult / a person "
-        "in their 20s/30s/40s or older, they MUST look like an adult of that age. "
-        "Do not infantilize adult characters even in a storybook or children's-book "
-        "illustration style.",
+        "Age fidelity: keep the chosen art style and its native character "
+        "proportions, but render each character at the EXACT age stated — adults as "
+        "full-grown adults (adult face, height, build), children as children. Never "
+        "draw an adult character as a small child.",
     ))
 
     prompt_sources.append(PromptSource("Style Prompt", 80, style_suffix))
@@ -1160,7 +1206,9 @@ async def generate_single_image(
                 model=settings.image_model,
                 prompt=prompt,
                 n=1,
-                size="1024x1536",  # tallest portrait size supported by gpt-image-1
+                # Portrait "1024x1536" for shortform (default); longform passes a
+                # landscape size like "1536x1024".
+                size=image_size,
                 quality=settings.image_quality,
             )
             image_data = response.data[0]
@@ -1232,6 +1280,7 @@ async def generate_single_image(
             await asyncio.sleep(delay)
 
     logger.info(f"Saved scene {scene.scene_number} image → {output_path}")
+    _postprocess_image(output_path, visual_style)
     return output_path
 
 
@@ -1399,3 +1448,90 @@ async def generate_scene_images(
 
     logger.info(f"Generated {len(image_paths)} scene images")
     return sorted(image_paths, key=lambda p: p.name)
+
+
+async def generate_longform_scene_images(
+    scenes: list[ScriptScene],
+    job_dir: Path,
+    character_sheet: Optional[str] = None,
+    on_progress: callable = None,
+    visual_style: Optional[str] = None,
+    scene_continuity_prompts: Optional[dict[int, str]] = None,
+    scene_states_by_number: Optional[dict[int, dict]] = None,
+    max_images: int = 16,
+    image_size: str = "1536x1024",
+) -> list[Path]:
+    """Longform image generation with IMAGE REUSE.
+
+    A longform video can have hundreds of scenes; generating one image per scene
+    would be prohibitively slow/expensive. Instead we generate at most `max_images`
+    distinct landscape images and map many consecutive scenes onto each one. The
+    scenes are split into `max_images` contiguous groups; the FIRST scene of each
+    group is used as the visual anchor that actually gets an image generated, and
+    every scene in the group reuses that image path.
+
+    Returns a per-scene list of image paths (length == len(scenes)); consecutive
+    entries deliberately repeat the same path so `compose_video`'s
+    is_first_appearance logic (video_composer.py) treats them as one visual.
+    """
+    images_dir = job_dir / "images"
+    images_dir.mkdir(parents=True, exist_ok=True)
+
+    n = len(scenes)
+    group_count = max(1, min(max_images, n))
+    # Contiguous, as-even-as-possible groups over the scene list.
+    boundaries = [round(i * n / group_count) for i in range(group_count + 1)]
+    groups = [scenes[boundaries[i]:boundaries[i + 1]] for i in range(group_count)]
+    groups = [g for g in groups if g]  # drop any empty groups (n < max_images edge)
+
+    logger.info(
+        "Longform image reuse: %d scenes → %d distinct images (%s)",
+        n, len(groups), image_size,
+    )
+
+    semaphore = asyncio.Semaphore(3)
+
+    async def _gen_anchor(group_index: int, anchor: ScriptScene) -> Path:
+        async with semaphore:
+            path = images_dir / f"image_{group_index:02d}.png"
+            try:
+                await generate_single_image(
+                    anchor,
+                    path,
+                    character_sheet=character_sheet,
+                    visual_style=visual_style,
+                    continuity_prompt=(scene_continuity_prompts or {}).get(anchor.scene_number),
+                    scene_state=(scene_states_by_number or {}).get(anchor.scene_number),
+                    image_size=image_size,
+                )
+            except Exception as e:
+                logger.error("Longform anchor image %s failed: %s", group_index, e)
+                if "billing" in str(e).lower() or "quota" in str(e).lower():
+                    raise
+                # Reuse the previous anchor image if one exists, else fail.
+                prev = images_dir / f"image_{group_index - 1:02d}.png"
+                if prev.exists() and prev.stat().st_size > 0:
+                    import shutil
+                    shutil.copy(prev, path)
+                    logger.info("Reused previous anchor image for group %s", group_index)
+                else:
+                    raise RuntimeError(
+                        f"Longform anchor image {group_index} failed with no reusable fallback: {e}"
+                    ) from e
+            if on_progress:
+                await on_progress(group_index + 1, len(groups))
+            return path
+
+    anchor_tasks = [_gen_anchor(i, group[0]) for i, group in enumerate(groups)]
+    anchor_paths = await asyncio.gather(*anchor_tasks)
+
+    # Expand: every scene in a group points at that group's single image.
+    per_scene_paths: list[Path] = []
+    for group, anchor_path in zip(groups, anchor_paths):
+        per_scene_paths.extend([anchor_path] * len(group))
+
+    logger.info(
+        "Longform generated %d distinct images for %d scenes",
+        len(anchor_paths), len(per_scene_paths),
+    )
+    return per_scene_paths

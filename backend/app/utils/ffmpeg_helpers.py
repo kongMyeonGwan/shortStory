@@ -38,6 +38,10 @@ class SceneSpec:
     is_first_appearance: bool = True
     subtitles: list[SubtitleSpec] = None
     visual_tone: str = "neutral"
+    # When set, this scene is an ANIMATED (image-to-video) clip: the renderer uses
+    # this pre-generated video as the visual source instead of the still image +
+    # Ken Burns zoompan. Subtitles are still burned in and the TTS audio is muxed.
+    video_clip_path: Path = None
 
 
 MARKDOWN_SUBTITLE_MARKERS = ("**", "__", "*", "_", "`")
@@ -283,8 +287,15 @@ def build_final_mp4_qa_report(
     }
 
 
-def assert_subtitles_valid_for_render(subtitles: list[SubtitleSpec], max_len: int = 18) -> dict[str, Any]:
-    report = validate_subtitles_for_render(subtitles, max_len=max_len)
+def assert_subtitles_valid_for_render(
+    subtitles: list[SubtitleSpec],
+    max_len: int = 18,
+    safe_width_px: int | None = None,
+    font_size: int = 114,
+) -> dict[str, Any]:
+    report = validate_subtitles_for_render(
+        subtitles, max_len=max_len, safe_width_px=safe_width_px, font_size=font_size
+    )
     if report["status"] != "PASS":
         raise SubtitleValidationError(report["issues"])
     return report
@@ -679,8 +690,13 @@ def write_ass_file(
     safe_width_ratio: float = 0.78,
     margin_l: int = 100,
     margin_r: int = 100,
+    font_size: int = 114,
 ) -> Path:
-    """Write subtitle specifications to an ASS file with visual styling."""
+    """Write subtitle specifications to an ASS file with visual styling.
+
+    font_size defaults to 114 (tuned for 1080-wide portrait shortform). Longform
+    passes a smaller size suited to a 1920-wide landscape frame.
+    """
     font_name = _get_font_name()
     # Caption vertical position: an explicit arg wins; otherwise use config, then a
     # sensible default. This lets callers (and tests) pin a ratio while production
@@ -720,7 +736,7 @@ def write_ass_file(
         # translucent caption box is drawn separately with ffmpeg drawbox, because
         # libass renders the BorderStyle=3 box fully opaque regardless of its alpha.
         # Outline=3 + a small shadow keep the glyphs readable over the box.
-        f"Style: Default,{font_name},114,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,1,3,1,2,{margin_l},{margin_r},{margin_v},1",
+        f"Style: Default,{font_name},{font_size},&H00FFFFFF,&H000000FF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,1,3,1,2,{margin_l},{margin_r},{margin_v},1",
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
@@ -920,6 +936,7 @@ def build_scene_video_cmd(
     width: int = 1080,
     height: int = 1920,
     fps: int = 30,
+    subtitle_font_size: int = 114,
 ) -> list[str]:
     """
     Build FFmpeg command to create a single scene video with:
@@ -942,7 +959,7 @@ def build_scene_video_cmd(
     # 2. Write ASS subtitle file dynamically
     ass_path = output_path.with_suffix(".ass")
     subtitles = spec.subtitles or [SubtitleSpec(text=spec.narration_text, start_time=0.0, end_time=duration)]
-    write_ass_file(subtitles, spec.visual_tone, ass_path)
+    write_ass_file(subtitles, spec.visual_tone, ass_path, width=width, height=height, font_size=subtitle_font_size)
 
     # 3. Format and escape ASS subtitles filter path for FFmpeg
     escaped_sub_path = format_subtitles_path(ass_path)
@@ -961,7 +978,12 @@ def build_scene_video_cmd(
     )
     box_chain = (box_filters + ",") if box_filters else ""
 
-    # 4. Construct filter chain (Pre-scaling to 3240x5760 to avoid jitter, zooming, then burning subtitles)
+    # 4. Construct filter chain (Pre-scale to 3× the target frame to avoid jitter
+    # during zoompan, then zoom, then burn subtitles). The prescale is derived from
+    # width/height so it is correct for BOTH portrait shortform (1080x1920 → 3240x5760,
+    # identical to the previous hardcoded value) AND landscape longform (1920x1080 →
+    # 5760x3240).
+    prescale_w, prescale_h = width * 3, height * 3
     apply_rain = False
     if spec.scene_number == 1:
         text_lower = spec.narration_text.lower()
@@ -972,16 +994,52 @@ def build_scene_video_cmd(
         has_keyword = any(kw in text_lower for kw in keywords)
         apply_rain = (spec.visual_tone == "emotional" or has_keyword)
 
+    # ── Animated (image-to-video) scene branch ──────────────────────────
+    # If this scene has a pre-generated video clip, use it as the visual source:
+    # no -loop, no zoompan (the clip already moves). We scale/pad it to the frame,
+    # hold the last frame (tpad) so a short clip covers the full narration duration,
+    # then burn subtitles. Audio is the scene's TTS as usual.
+    if getattr(spec, "video_clip_path", None):
+        ffmpeg = get_ffmpeg_path()
+        # scale to fit inside the frame preserving aspect, pad to exact WxH, hold
+        # last frame to reach `duration`, then subtitle box + burn-in.
+        clip_chain = (
+            f"[0:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height},"
+            f"tpad=stop_mode=clone:stop_duration={duration:.2f},"
+            f"fps={fps},format=yuv420p,{box_chain}subtitles='{escaped_sub_path}'[outv]"
+        )
+        cmd = [
+            ffmpeg, "-y",
+            "-i", str(spec.video_clip_path),
+            "-i", str(spec.audio_path),
+            "-filter_complex", clip_chain,
+            "-map", "[outv]",
+            "-map", "1:a",
+            "-c:v", "libx264",
+            "-preset", "medium",
+            "-crf", "18",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-ar", "44100",
+            "-t", str(duration),
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+            "-shortest",
+            str(output_path),
+        ]
+        return cmd
+
     if apply_rain:
         logger.info(f"Applying procedural falling rain animation to scene {spec.scene_number}")
         filter_complex = (
-            f"[0:v]scale=3240:5760:flags=lanczos,{zoompan},format=yuv420p[zoomed]; "
+            f"[0:v]scale={prescale_w}:{prescale_h}:flags=lanczos,{zoompan},format=yuv420p[zoomed]; "
             f"color=c=black:s={width}x{height}:d={duration:.2f}[bg]; "
             f"[bg]noise=all_strength=80:all_flags=u,scroll=vertical=0.15,scale={width}:40,scale={width}:{height},format=yuv420p[rain]; "
             f"[zoomed][rain]blend=all_mode=screen:all_opacity=0.25,{box_chain}subtitles='{escaped_sub_path}'[outv]"
         )
     else:
-        filter_complex = f"[0:v]scale=3240:5760:flags=lanczos,{zoompan},{box_chain}subtitles='{escaped_sub_path}'[outv]"
+        filter_complex = f"[0:v]scale={prescale_w}:{prescale_h}:flags=lanczos,{zoompan},{box_chain}subtitles='{escaped_sub_path}'[outv]"
 
     ffmpeg = get_ffmpeg_path()
     cmd = [

@@ -62,6 +62,39 @@ export interface PipelineState {
   lastRequest: GenerateRequest | null;
 }
 
+/* Manual (semi-auto) image-to-video mode */
+export interface ManualScene {
+  scene_number: number;
+  narration: string;
+  image_url: string;
+  image_path: string;
+  suggested_motion_prompt: string;
+}
+
+export interface ManualSelection {
+  scene_number: number;
+  motion_prompt?: string;
+}
+
+export type ManualPhase =
+  | 'idle'          // before starting
+  | 'images'        // phase 1 running (script + images)
+  | 'selecting'     // paused: user picks scenes to animate
+  | 'rendering'     // phase 2 running (animate + render)
+  | 'completed'
+  | 'error';
+
+export interface ManualState {
+  phase: ManualPhase;
+  jobId: string | null;
+  title: string | null;
+  scenes: ManualScene[];
+  progress: number;
+  currentMessage: string;
+  resultUrl: string | null;
+  error: string | null;
+}
+
 /* Pipeline step metadata */
 export const PIPELINE_STEPS: JobStep[] = ['script', 'images', 'tts', 'render'];
 
@@ -94,4 +127,14 @@ export const DURATION_OPTIONS = [
   { value: 300, label: '5분' },
   { value: 600, label: '10분' },
   { value: 900, label: '15분' },
+];
+
+/* Longform durations (minutes → seconds). Separate from shortform options. */
+export const LONGFORM_DURATION_OPTIONS = [
+  { value: 180,  label: '3분 (빠른 테스트)' },
+  { value: 600,  label: '10분' },
+  { value: 1200, label: '20분' },
+  { value: 1800, label: '30분' },
+  { value: 3600, label: '1시간' },
+  { value: 7200, label: '2시간' },
 ];

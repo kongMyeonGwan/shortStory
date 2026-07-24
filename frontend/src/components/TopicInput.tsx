@@ -27,7 +27,7 @@ export default function TopicInput({ onSubmit, disabled }: Props) {
   const [useCrossfade, setUseCrossfade] = useState(false);
   const [crossfadeDuration, setCrossfadeDuration] = useState(0.6);
   const [visualStyle, setVisualStyle] = useState('storybook');
-  const [voiceSpeedFactor, setVoiceSpeedFactor] = useState(1.2);
+  const [voiceSpeedFactor, setVoiceSpeedFactor] = useState(1.1);
   const [genMode, setGenMode] = useState<'auto' | 'manual'>('auto');
   const [story, setStory] = useState('');
   // manual sub-mode: 'verbatim' = use my text as-is (only split into cards),
@@ -45,40 +45,45 @@ export default function TopicInput({ onSubmit, disabled }: Props) {
   ]);
   const [showAdvanced, setShowAdvanced] = useState(true);
 
-  // Fetch available voices, bgms, and styles on mount
+  // Fetch available voices, bgms, and styles on mount.
+  // These lists gate whether the voice/style dropdowns render, so a transient
+  // failure (e.g. the backend briefly restarting) used to make those selectors
+  // vanish permanently until a manual reload. We retry a few times until the
+  // list is populated so the UI recovers on its own.
   useEffect(() => {
-    fetch('/api/generate/voices')
-      .then(r => r.json())
-      .then(data => {
-        if (data.voices?.length) {
-          setVoices(data.voices);
-        }
-      })
-      .catch(() => {});
+    let cancelled = false;
 
-    fetch('/api/generate/bgms')
-      .then(r => r.json())
-      .then(data => {
-        if (data.bgms?.length) {
-          setBgmOptions(data.bgms);
-        }
-      })
-      .catch(() => {});
-
-    fetch('/api/generate/styles')
-      .then(r => r.json())
-      .then(data => {
-        if (data.styles?.length) {
-          setStyleOptions(data.styles);
-          const hasStorybook = data.styles.some((s: any) => s.id === 'storybook');
-          if (hasStorybook) {
-            setVisualStyle('storybook');
-          } else {
-            setVisualStyle(data.styles[0].id);
+    const loadWithRetry = async (
+      url: string,
+      pick: (data: any) => any[] | undefined,
+      apply: (list: any[]) => void,
+      attempts = 5,
+    ) => {
+      for (let i = 0; i < attempts && !cancelled; i++) {
+        try {
+          const res = await fetch(url);
+          const data = await res.json();
+          const list = pick(data);
+          if (list?.length) {
+            if (!cancelled) apply(list);
+            return;
           }
+        } catch {
+          /* retry below */
         }
-      })
-      .catch(() => {});
+        await new Promise(r => setTimeout(r, 1500));
+      }
+    };
+
+    loadWithRetry('/api/generate/voices', d => d.voices, list => setVoices(list));
+    loadWithRetry('/api/generate/bgms', d => d.bgms, list => setBgmOptions(list));
+    loadWithRetry('/api/generate/styles', d => d.styles, list => {
+      setStyleOptions(list);
+      const hasStorybook = list.some((s: any) => s.id === 'storybook');
+      setVisualStyle(hasStorybook ? 'storybook' : list[0].id);
+    });
+
+    return () => { cancelled = true; };
   }, []);
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -368,8 +373,8 @@ export default function TopicInput({ onSubmit, disabled }: Props) {
                   >
                     <option value={0.8}>0.8배속 (느리게)</option>
                     <option value={0.9}>0.9배속</option>
-                    <option value={1.0}>1.0배속 (기본)</option>
-                    <option value={1.1}>1.1배속</option>
+                    <option value={1.0}>1.0배속</option>
+                    <option value={1.1}>1.1배속 (기본)</option>
                     <option value={1.2}>1.2배속</option>
                     <option value={1.3}>1.3배속</option>
                     <option value={1.4}>1.4배속</option>

@@ -281,7 +281,14 @@ async def generate_scene_audio_with_timestamps(
             )
         except Exception as fallback_err:
             logger.error(f"Standard fallback also failed: {fallback_err}")
-            _generate_silence(output_path, duration=3.0)
+            # Last resort before silence: the narration may simply be too long for
+            # one request (common in longform). Chunk it and concatenate the audio
+            # so we don't lose the whole scene to 3s of silence.
+            chunked_ok = await _synthesize_long_narration(
+                clean_narration, scene_number, output_path, voice
+            )
+            if not chunked_ok:
+                _generate_silence(output_path, duration=3.0)
 
     return output_path, alignment_data
 
@@ -307,6 +314,114 @@ def _mock_tts_duration(text: str, language: str = "ko") -> float:
     else:
         seconds = len(clean) / 5.6
     return max(1.0, seconds)
+
+
+def _split_narration_into_chunks(text: str, max_chars: int = 700) -> list[str]:
+    """Split a long narration into <= max_chars chunks at sentence boundaries.
+
+    ElevenLabs enforces a per-request character limit; a very long longform
+    narration segment would exceed it and (in the current code) silently fall back
+    to 3s of silence. We split on sentence enders (. ! ? 。 …  and Korean 다./요.)
+    so each request stays under the limit while keeping natural prosody breaks.
+    """
+    import re
+
+    text = text.strip()
+    if len(text) <= max_chars:
+        return [text] if text else []
+
+    # Split keeping the delimiter with the sentence.
+    parts = re.split(r'(?<=[.!?。…])\s+', text)
+    chunks: list[str] = []
+    current = ""
+    for part in parts:
+        if not part:
+            continue
+        # A single sentence longer than the limit is hard-split on spaces.
+        while len(part) > max_chars:
+            cut = part.rfind(" ", 0, max_chars)
+            cut = cut if cut > 0 else max_chars
+            head, part = part[:cut].strip(), part[cut:].strip()
+            if head:
+                chunks.append(head)
+        if not current:
+            current = part
+        elif len(current) + 1 + len(part) <= max_chars:
+            current = f"{current} {part}"
+        else:
+            chunks.append(current)
+            current = part
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+async def _synthesize_long_narration(
+    clean_narration: str,
+    scene_number: int,
+    output_path: Path,
+    voice: str,
+) -> bool:
+    """Synthesize a long narration by chunking + concatenating the audio.
+
+    Used as a resilience fallback when a single TTS request fails or the narration
+    exceeds the per-request limit. Timestamps are NOT produced here (callers fall
+    back to proportional subtitle timing). Returns True on success.
+    """
+    import base64
+    from elevenlabs.client import ElevenLabs
+    from app.utils.ffmpeg_helpers import get_ffmpeg_path
+    import subprocess
+
+    chunks = _split_narration_into_chunks(clean_narration)
+    if not chunks:
+        return False
+
+    logger.info("Scene %s: chunked TTS into %d parts", scene_number, len(chunks))
+    tmp_dir = output_path.parent / f".tts_chunks_{scene_number}"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    chunk_paths: list[Path] = []
+
+    def _convert(text: str) -> bytes:
+        client_sync = ElevenLabs(api_key=settings.elevenlabs_api_key)
+        audio = client_sync.text_to_speech.convert(
+            voice_id=voice,
+            text=text,
+            model_id=settings.tts_model,
+            output_format="mp3_44100_128",
+        )
+        return b"".join(audio) if hasattr(audio, "__iter__") and not isinstance(audio, (bytes, bytearray)) else bytes(audio)
+
+    try:
+        for i, chunk in enumerate(chunks):
+            audio_bytes = await asyncio.to_thread(_convert, chunk)
+            if not audio_bytes:
+                raise ValueError(f"empty audio for chunk {i}")
+            cp = tmp_dir / f"chunk_{i:03d}.mp3"
+            cp.write_bytes(audio_bytes)
+            chunk_paths.append(cp)
+
+        # Concatenate the chunk mp3s into the scene output via ffmpeg concat demuxer.
+        concat_list = tmp_dir / "list.txt"
+        concat_list.write_text(
+            "".join(f"file '{p.as_posix()}'\n" for p in chunk_paths), encoding="utf-8"
+        )
+        ffmpeg = get_ffmpeg_path()
+        cmd = [ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list),
+               "-c", "copy", str(output_path)]
+        res = await asyncio.to_thread(
+            lambda: subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        )
+        if res.returncode != 0:
+            raise RuntimeError(res.stderr.decode("utf-8", errors="replace")[-300:])
+        logger.info("Scene %s: concatenated %d TTS chunks → %s", scene_number, len(chunk_paths), output_path)
+        return True
+    except Exception as e:
+        logger.error("Chunked TTS failed for scene %s: %s", scene_number, e)
+        return False
+    finally:
+        import shutil
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _generate_silence(output_path: Path, duration: float = 2.0) -> None:

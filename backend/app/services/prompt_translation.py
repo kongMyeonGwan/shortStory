@@ -245,6 +245,11 @@ def _normalized_contract_block(contract: SceneContractState) -> str:
     # trip the image safety filter. None (unset) now means "not applicable".
     if contract.prince_is_statue is True:
         parts.append("prince_is_statue=true; prince is not a living human")
+    # No concrete state fields set (e.g. a non-Happy-Prince / user's own story where
+    # the whole contract is unset) → emit nothing instead of a bare empty header that
+    # would just bloat every prompt.
+    if len(parts) == 1:
+        return ""
     return " ".join(parts) + "."
 
 
